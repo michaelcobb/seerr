@@ -173,10 +173,17 @@ musicRoutes.get('/search', async (req, res, next) => {
     let recordings: MusicBrainzRecordingSearchResult[] = [];
 
     if (full) {
+      // 100 is MusicBrainz's own max per request. Worth asking for here
+      // specifically because this is a deliberate, one-off search (see the
+      // full-gating comment above) and because MusicBrainz's search has no
+      // popularity ranking -- a generic title ties many entries at the same
+      // score, so a well-known match can easily sit outside the first 20
+      // for no reason related to actual relevance.
+      const FULL_SEARCH_LIMIT = 100;
       [artists, releaseGroups, recordings] = await Promise.all([
         musicbrainz.searchArtists(query),
-        musicbrainz.searchReleaseGroups(query),
-        musicbrainz.searchRecordings(query),
+        musicbrainz.searchReleaseGroups(query, FULL_SEARCH_LIMIT),
+        musicbrainz.searchRecordings(query, FULL_SEARCH_LIMIT),
       ]);
     } else {
       artists = await musicbrainz.searchArtists(query);

@@ -129,8 +129,21 @@ class MusicBrainzAPI extends ExternalAPI {
   // down to one card per artist, so a generous per-entity-type limit here
   // just gives that merge more candidates to rank from -- it doesn't mean
   // 20 release-group cards can show up on their own.
+  //
+  // `limit` defaults to 20 for the plain path, but the /search route's
+  // `full` (deliberate, one-off) search asks for MusicBrainz's max of 100.
+  // MusicBrainz's search has no popularity signal -- a generic one-word
+  // title like "Homecoming" ties dozens/hundreds of release-groups and
+  // recordings at the same relevance score, and which ones land in the
+  // first 20 is arbitrary. 100 (the API's own ceiling) gives a well-known
+  // but not top-of-alphabet match a real chance of being included, without
+  // the unbounded growth a true "search everything" would mean for the
+  // merge step and the Fanart.tv fan-out below it (both still work off the
+  // final top-20-by-score slice, so this only widens the candidate pool
+  // that gets ranked from, not what finally renders).
   public searchReleaseGroups = async (
-    query: string
+    query: string,
+    limit = 20
   ): Promise<MusicBrainzReleaseGroupSearchResult[]> => {
     if (!query.trim()) {
       return [];
@@ -139,7 +152,7 @@ class MusicBrainzAPI extends ExternalAPI {
     try {
       const data = await this.get<MusicBrainzReleaseGroupSearchResponse>(
         '/release-group',
-        { params: { query, limit: 20 } },
+        { params: { query, limit } },
         21600
       );
 
@@ -153,7 +166,8 @@ class MusicBrainzAPI extends ExternalAPI {
   };
 
   public searchRecordings = async (
-    query: string
+    query: string,
+    limit = 20
   ): Promise<MusicBrainzRecordingSearchResult[]> => {
     if (!query.trim()) {
       return [];
@@ -162,7 +176,7 @@ class MusicBrainzAPI extends ExternalAPI {
     try {
       const data = await this.get<MusicBrainzRecordingSearchResponse>(
         '/recording',
-        { params: { query, limit: 20 } },
+        { params: { query, limit } },
         21600
       );
 

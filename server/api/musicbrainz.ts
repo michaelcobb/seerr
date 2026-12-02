@@ -39,6 +39,23 @@ interface MusicBrainzArtistDetail extends MusicBrainzArtist {
   'release-groups'?: MusicBrainzReleaseGroup[];
 }
 
+export interface MusicBrainzArtistAlias {
+  name: string;
+  'sort-name'?: string;
+  locale?: string | null;
+  type?: string | null;
+  // MusicBrainz's own "most representative" alternate name for a locale --
+  // e.g. "Kanye West" for the artist MusicBrainz lists today as "Ye".
+  primary?: boolean | null;
+  begin?: string | null;
+  end?: string | null;
+  ended?: boolean;
+}
+
+interface MusicBrainzArtistAliasesResponse {
+  aliases?: MusicBrainzArtistAlias[];
+}
+
 // Shared by release-group and recording search results: who performed it,
 // in credited order (a feature/collab has more than one entry). Search
 // routes use the first entry as "the" artist to link a match back to --
@@ -184,6 +201,47 @@ class MusicBrainzAPI extends ExternalAPI {
     } catch (e) {
       throw new Error(
         `[MusicBrainz] Failed to search recordings: ${e.message}`,
+        { cause: e }
+      );
+    }
+  };
+
+  // Just the alias names for one artist (e.g. "Kanye West" for the artist
+  // MusicBrainz lists today as "Ye") -- Lidarr's own artist record has no
+  // equivalent field at all; it stores exactly one name, and its indexer
+  // search is built from that name alone. Used to give Lidarr's search a
+  // second try under a name an indexer might actually recognize when the
+  // canonical one draws a blank, for a renamed artist or anyone in a
+  // similar situation. Primary aliases (MusicBrainz's own "most
+  // representative" alternate name for a locale) are sorted first, since a
+  // historical/locale-specific variant is far less likely to be what an
+  // indexer's release names actually use.
+  public getArtistAliases = async (mbid: string): Promise<string[]> => {
+    try {
+      const data = await this.get<MusicBrainzArtistAliasesResponse>(
+        `/artist/${mbid}`,
+        { params: { inc: 'aliases' } },
+        21600
+      );
+
+      const sorted = [...(data.aliases ?? [])].sort(
+        (a, b) => Number(b.primary ?? false) - Number(a.primary ?? false)
+      );
+
+      const seen = new Set<string>();
+      const names: string[] = [];
+      for (const alias of sorted) {
+        const key = alias.name?.trim().toLowerCase();
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          names.push(alias.name);
+        }
+      }
+
+      return names;
+    } catch (e) {
+      throw new Error(
+        `[MusicBrainz] Failed to retrieve artist aliases ${mbid}: ${e.message}`,
         { cause: e }
       );
     }

@@ -140,6 +140,37 @@ class LidarrAPI extends ServarrBase<Record<string, never>> {
   };
 
   /**
+   * Changes the artist-level display name Lidarr has stored -- the *only*
+   * name field Lidarr's artist record has (confirmed against Lidarr's own
+   * ArtistResource schema: no alias/alternate-name field exists anywhere on
+   * it), and the one its own ReleaseSearchService builds indexer queries
+   * from. Used to briefly rename an artist to one of their MusicBrainz
+   * aliases, trigger a search, then rename back -- giving indexers a real
+   * chance at a release only tagged under a former/alternate name, since
+   * Lidarr itself has no way to search under more than one name at once.
+   * Like setArtistMonitored, this sends the artist's full resource (minus
+   * the one changed field) since Lidarr's PUT /artist expects the whole
+   * object.
+   */
+  public renameArtist = async (
+    artist: LidarrArtist,
+    artistName: string
+  ): Promise<LidarrArtist> => {
+    try {
+      const response = await this.axios.put<LidarrArtist>(
+        `/artist/${artist.id}`,
+        { ...artist, artistName }
+      );
+
+      return response.data;
+    } catch (e) {
+      throw new Error(`[Lidarr] Failed to rename artist: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /**
    * Looks up an artist by MusicBrainz ID via Lidarr's own metadata-provider
    * lookup (Lidarr accepts `lidarr:<mbid>` as a search term for an exact
    * match). Returns undefined if Lidarr's metadata provider has nothing for

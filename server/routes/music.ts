@@ -218,8 +218,24 @@ musicRoutes.get('/search', async (req, res, next) => {
         }
       }
 
+      // Only the handful most likely to be what the search actually means
+      // get resolved against MusicBrainz -- each one not already known is a
+      // sequential, rate-limited call (see above), so resolving all of a
+      // 25-track search's distinct artists can turn a one-off search into a
+      // double-digit-second wait. Capping to the most popular few keeps
+      // that bounded without losing anything that would realistically have
+      // shown up in the final top-20 anyway: compareCandidates ranks a
+      // Deezer-confirmed match ahead of plain MusicBrainz ties regardless,
+      // so an artist too far down this list to make the cut wouldn't have
+      // displaced anything either way.
+      const DEEZER_RESOLVE_LIMIT = 5;
+      const topTracksToResolve = Array.from(bestTrackByArtist.values())
+        .sort((a, b) => b.rank - a.rank)
+        .slice(0, DEEZER_RESOLVE_LIMIT);
+
       const songCandidates: MusicSearchCandidate[] = [];
-      for (const [key, track] of bestTrackByArtist) {
+      for (const track of topTracksToResolve) {
+        const key = normalizeForDeezerLookup(track.artist.name);
         let mbArtist = knownArtistsByName.get(key);
         if (!mbArtist) {
           try {

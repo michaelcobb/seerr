@@ -39,6 +39,45 @@ interface MusicBrainzArtistDetail extends MusicBrainzArtist {
   'release-groups'?: MusicBrainzReleaseGroup[];
 }
 
+// Shared by release-group and recording search results: who performed it,
+// in credited order (a feature/collab has more than one entry). Search
+// routes use the first entry as "the" artist to link a match back to --
+// same convention MusicBrainz's own web search results list uses.
+export interface MusicBrainzArtistCredit {
+  name: string;
+  joinphrase?: string;
+  artist: {
+    id: string;
+    name: string;
+    'sort-name'?: string;
+    disambiguation?: string;
+  };
+}
+
+export interface MusicBrainzReleaseGroupSearchResult {
+  id: string;
+  title: string;
+  score?: number;
+  'primary-type'?: string;
+  'first-release-date'?: string;
+  'artist-credit'?: MusicBrainzArtistCredit[];
+}
+
+interface MusicBrainzReleaseGroupSearchResponse {
+  'release-groups': MusicBrainzReleaseGroupSearchResult[];
+}
+
+export interface MusicBrainzRecordingSearchResult {
+  id: string;
+  title: string;
+  score?: number;
+  'artist-credit'?: MusicBrainzArtistCredit[];
+}
+
+interface MusicBrainzRecordingSearchResponse {
+  recordings: MusicBrainzRecordingSearchResult[];
+}
+
 class MusicBrainzAPI extends ExternalAPI {
   constructor() {
     super(
@@ -80,6 +119,57 @@ class MusicBrainzAPI extends ExternalAPI {
     } catch (e) {
       throw new Error(
         `[MusicBrainz] Failed to search artists: ${e.message}`,
+        { cause: e }
+      );
+    }
+  };
+
+  // Same capping rationale as searchArtists above. music.ts's unified
+  // /search merges this with searchArtists/searchRecordings and dedupes
+  // down to one card per artist, so a generous per-entity-type limit here
+  // just gives that merge more candidates to rank from -- it doesn't mean
+  // 20 release-group cards can show up on their own.
+  public searchReleaseGroups = async (
+    query: string
+  ): Promise<MusicBrainzReleaseGroupSearchResult[]> => {
+    if (!query.trim()) {
+      return [];
+    }
+
+    try {
+      const data = await this.get<MusicBrainzReleaseGroupSearchResponse>(
+        '/release-group',
+        { params: { query, limit: 20 } },
+        21600
+      );
+
+      return data['release-groups'];
+    } catch (e) {
+      throw new Error(
+        `[MusicBrainz] Failed to search release groups: ${e.message}`,
+        { cause: e }
+      );
+    }
+  };
+
+  public searchRecordings = async (
+    query: string
+  ): Promise<MusicBrainzRecordingSearchResult[]> => {
+    if (!query.trim()) {
+      return [];
+    }
+
+    try {
+      const data = await this.get<MusicBrainzRecordingSearchResponse>(
+        '/recording',
+        { params: { query, limit: 20 } },
+        21600
+      );
+
+      return data.recordings;
+    } catch (e) {
+      throw new Error(
+        `[MusicBrainz] Failed to search recordings: ${e.message}`,
         { cause: e }
       );
     }

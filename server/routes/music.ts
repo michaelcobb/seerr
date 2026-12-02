@@ -1,6 +1,12 @@
 import FanartTvAPI from '@server/api/fanarttv';
 import LidarrAPI from '@server/api/servarr/lidarr';
 import MusicBrainzAPI from '@server/api/musicbrainz';
+import type {
+  MusicBrainzArtist,
+  MusicBrainzArtistCredit,
+  MusicBrainzReleaseGroupSearchResult,
+  MusicBrainzRecordingSearchResult,
+} from '@server/api/musicbrainz';
 import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
@@ -60,30 +66,156 @@ async function lookupArtistImages(
   }
 }
 
+// One candidate artist to show a card for, with the best-scoring reason it
+// matched the query -- a direct artist-name hit, or one of their albums or
+// songs. mergeMusicSearchResults produces these; the /search route below
+// fills in the rest (image, formatted fields) for the final response.
+interface MusicSearchCandidate {
+  artistId: string;
+  artistName: string;
+  score: number;
+  matchType: 'artist' | 'album' | 'song';
+  matchTitle?: string;
+  // Only ever populated from a direct artist hit -- a release-group/
+  // recording's artist-credit carries just id/name/sort-name/
+  // disambiguation, not type/country/life-span (see mergeMusicSearchResults).
+  artist?: MusicBrainzArtist;
+}
+
+// The credited artist a release-group/recording match should link back to
+// and be requestable as -- the first artist-credit entry, same convention
+// MusicBrainz's own web search uses for a multi-artist credit (a feat./
+// collab still shows under its primary/first-listed artist).
+function primaryCreditedArtist(
+  credits: MusicBrainzArtistCredit[] | undefined
+) {
+  return credits?.[0]?.artist;
+}
+
+/**
+ * Merges MusicBrainz's three separate, independently-ranked search result
+ * sets (artists, albums, songs) into one list of artist cards, each
+ * labeled with whichever match -- its own name, an album, or a song -- was
+ * the most relevant reason it showed up. An artist found through more than
+ * one of these (e.g. an artist whose own name AND one of their albums both
+ * match) gets exactly one card, keeping its single highest-scoring match.
+ */
+function mergeMusicSearchResults(
+  artists: MusicBrainzArtist[],
+  releaseGroups: MusicBrainzReleaseGroupSearchResult[],
+  recordings: MusicBrainzRecordingSearchResult[]
+): MusicSearchCandidate[] {
+  const byArtistId = new Map<string, MusicSearchCandidate>();
+
+  function consider(candidate: MusicSearchCandidate) {
+    const existing = byArtistId.get(candidate.artistId);
+    if (!existing || candidate.score > existing.score) {
+      byArtistId.set(candidate.artistId, candidate);
+    }
+  }
+
+  for (const artist of artists) {
+    consider({
+      artistId: artist.id,
+      artistName: artist.name,
+      score: artist.score ?? 0,
+      matchType: 'artist',
+      artist,
+    });
+  }
+
+  for (const releaseGroup of releaseGroups) {
+    const credited = primaryCreditedArtist(releaseGroup['artist-credit']);
+    if (!credited) continue;
+    consider({
+      artistId: credited.id,
+      artistName: credited.name,
+      score: releaseGroup.score ?? 0,
+      matchType: 'album',
+      matchTitle: releaseGroup.title,
+    });
+  }
+
+  for (const recording of recordings) {
+    const credited = primaryCreditedArtist(recording['artist-credit']);
+    if (!credited) continue;
+    consider({
+      artistId: credited.id,
+      artistName: credited.name,
+      score: recording.score ?? 0,
+      matchType: 'song',
+      matchTitle: recording.title,
+    });
+  }
+
+  return Array.from(byArtistId.values()).sort((a, b) => b.score - a.score);
+}
+
 musicRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
+  // Album/song matching (the release-group/recording fan-out below) is
+  // opt-in via ?full=1, used only for a deliberate, one-off search (Enter,
+  // the search icon, or a manual refresh) -- never the default live,
+  // per-keystroke path. A prior version of this route always fanned out to
+  // all three MusicBrainz endpoints on every call and was reverted after
+  // live testing showed MusicBrainz's own search-server throttling kicking
+  // in hard under that volume (sustained 503s across all three endpoints,
+  // including on a cold first search). Gating it behind an explicit,
+  // infrequent trigger keeps the default path exactly as before (one
+  // MusicBrainz call per search) while still allowing a deeper search when
+  // a person actually commits to one.
+  const full = req.query.full === '1';
 
   try {
     const musicbrainz = new MusicBrainzAPI();
-    const artists = await musicbrainz.searchArtists(query);
+    let artists: MusicBrainzArtist[] = [];
+    let releaseGroups: MusicBrainzReleaseGroupSearchResult[] = [];
+    let recordings: MusicBrainzRecordingSearchResult[] = [];
+
+    if (full) {
+      [artists, releaseGroups, recordings] = await Promise.all([
+        musicbrainz.searchArtists(query),
+        musicbrainz.searchReleaseGroups(query),
+        musicbrainz.searchRecordings(query),
+      ]);
+    } else {
+      artists = await musicbrainz.searchArtists(query);
+    }
+
+    // Capped the same way searchArtists' own 20-result page was -- bounds
+    // how many Fanart.tv lookups fan out below, and keeps the row to a
+    // sensible length -- after merging gives the three result sets a
+    // chance to actually compete on relevance first, rather than just
+    // taking the top 20 of each before anything is comparable.
+    const candidates = mergeMusicSearchResults(
+      artists,
+      releaseGroups,
+      recordings
+    ).slice(0, 20);
 
     const fanarttv = new FanartTvAPI();
     const images: { thumbUrl?: string; backgroundUrl?: string }[] =
       fanarttv.hasApiKey
         ? await Promise.all(
-            artists.map((artist) => lookupArtistImages(fanarttv, artist.id))
+            candidates.map((candidate) =>
+              lookupArtistImages(fanarttv, candidate.artistId)
+            )
           )
-        : artists.map(() => ({}));
+        : candidates.map(() => ({}));
 
     return res.status(200).json({
-      results: artists.map((artist, i) => ({
-        mbid: artist.id,
-        name: artist.name,
-        type: artist.type,
-        disambiguation: artist.disambiguation,
-        country: artist.country,
+      results: candidates.map((candidate, i) => ({
+        mbid: candidate.artistId,
+        name: candidate.artistName,
+        type: candidate.artist?.type,
+        disambiguation: candidate.artist?.disambiguation,
+        country: candidate.artist?.country,
         imageUrl: images[i].thumbUrl,
-        beginYear: artist['life-span']?.begin?.slice(0, 4),
+        beginYear: candidate.artist?.['life-span']?.begin?.slice(0, 4),
+        // Why this artist matched, for the UI to show as context (e.g.
+        // "Album: Homecoming") when it wasn't their own name that matched.
+        matchType: candidate.matchType,
+        matchTitle: candidate.matchTitle,
       })),
     });
   } catch (e) {

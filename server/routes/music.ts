@@ -608,25 +608,16 @@ musicRoutes.post(
         artistId = added.id;
       }
 
-      // Lidarr only ever searches a monitored artist's albums -- even for
-      // an explicit, per-album AlbumSearch command below -- and its own
-      // POST /artist doesn't reliably honor a top-level monitored: true
-      // alongside addOptions.monitor: 'none' (the artist can come back
-      // unmonitored regardless of what was sent). Re-check/fix it up
-      // explicitly rather than trust either addArtist's response or an
-      // artist that already existed in Lidarr for some other reason.
-      const lidarrArtist = await lidarr.api.getArtist(artistId);
-      if (!lidarrArtist.monitored) {
-        await lidarr.api.setArtistMonitored(lidarrArtist, true);
-      }
-
       // Lidarr populates a freshly-added artist's album list via its own
       // async metadata refresh, not synchronously within the POST /artist
       // call above -- calling getAlbums() immediately can come back empty
       // (live-observed: the very first request after adding a brand-new
       // artist 404'd here, then a same-second retry succeeded once
       // Lidarr's refresh had caught up). Poll briefly instead of making
-      // the person click Request twice to get the same effect.
+      // the person click Request twice to get the same effect. This also
+      // doubles as waiting out that same background job before the
+      // monitored-flag fix-up below, which it turned out to be clobbering
+      // (see that comment).
       const ALBUM_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
       let albums: LidarrAlbum[] = [];
       for (const delayMs of ALBUM_LIST_RETRY_DELAYS_MS) {
@@ -642,6 +633,26 @@ musicRoutes.post(
           status: 404,
           message: "Lidarr's metadata provider has no match for this album",
         });
+      }
+
+      // Lidarr only ever searches a monitored artist's albums -- even for
+      // an explicit, per-album AlbumSearch command below -- and its own
+      // POST /artist doesn't reliably honor a top-level monitored: true
+      // alongside addOptions.monitor: 'none' (the artist can come back
+      // unmonitored regardless of what was sent). Re-check/fix it up
+      // explicitly rather than trust either addArtist's response or an
+      // artist that already existed in Lidarr for some other reason.
+      //
+      // Done here, AFTER the album-list poll above, not right after
+      // addArtist -- live-observed: setting it immediately after
+      // addArtist (before the poll) got silently reverted back to
+      // unmonitored every time, apparently by the same background
+      // metadata-refresh job that poll is waiting out. By the time the
+      // album list has shown up, that job should actually be done, so
+      // this fix-up is far less likely to get raced and overwritten.
+      const lidarrArtist = await lidarr.api.getArtist(artistId);
+      if (!lidarrArtist.monitored) {
+        await lidarr.api.setArtistMonitored(lidarrArtist, true);
       }
 
       if (isNewArtist) {

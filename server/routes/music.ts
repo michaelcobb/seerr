@@ -294,9 +294,32 @@ musicRoutes.get('/search', async (req, res, next) => {
       // works well.
       const ALBUM_SEARCH_LIMIT = 100;
       const deezer = new DeezerAPI();
+      // Each source is isolated with its own catch: a transient failure in
+      // EITHER one (a MusicBrainz 503 under load, a Deezer timeout, etc.)
+      // used to reject this whole Promise.all, which propagated up through
+      // the route's try/catch and failed the ENTIRE /search response --
+      // wiping out even the plain artist-name matches that had already
+      // succeeded independently above. Now a failure here just means no
+      // album/song matches from that one source this time, not no results
+      // at all. This is what was actually behind "searching 'ye' returns
+      // nothing, searching 'kanye' works" -- not an alias/ranking problem
+      // (MusicBrainz already ranks the right artist top for both queries),
+      // just bad luck on which query's request landed during a 503 streak.
       const [releaseGroups, deezerTracks] = await Promise.all([
-        musicbrainz.searchReleaseGroups(query, ALBUM_SEARCH_LIMIT),
-        deezer.searchTracks(query, 25),
+        musicbrainz.searchReleaseGroups(query, ALBUM_SEARCH_LIMIT).catch((e) => {
+          logger.warn(
+            'Album matching unavailable for this search (MusicBrainz failure) -- continuing with artist/song matches only',
+            { label: 'Music', message: e.message }
+          );
+          return [];
+        }),
+        deezer.searchTracks(query, 25).catch((e) => {
+          logger.warn(
+            'Song matching unavailable for this search (Deezer failure) -- continuing with artist/album matches only',
+            { label: 'Music', message: e.message }
+          );
+          return [];
+        }),
       ]);
 
       const albumCandidates: MusicSearchCandidate[] = [];

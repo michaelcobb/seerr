@@ -123,7 +123,7 @@ function scheduleAlbumMonitoringReassert(
           artistId,
           albumMbid,
           delayMs,
-          message: e.message,
+          errorMessage: e.message,
         });
       });
   }, delayMs).unref();
@@ -206,7 +206,7 @@ async function searchAlbumUnderBestAlias(
           artistId,
           alias,
           originalName,
-          message: e.message,
+          errorMessage: e.message,
         }
       );
     }
@@ -233,7 +233,7 @@ function scheduleAliasAlbumSearch(
         label: 'Music',
         artistId,
         lidarrAlbumId,
-        message: e.message,
+        errorMessage: e.message,
       });
     });
   }, delayMs).unref();
@@ -270,7 +270,7 @@ async function lookupArtistImages(
     logger.warn('Failed to fetch Fanart.tv images for artist', {
       label: 'Music',
       mbid,
-      message: e.message,
+      errorMessage: e.message,
     });
     return {};
   }
@@ -425,14 +425,14 @@ musicRoutes.get('/search', async (req, res, next) => {
         musicbrainz.searchReleaseGroups(query, ALBUM_SEARCH_LIMIT).catch((e) => {
           logger.warn(
             'Album matching unavailable for this search (MusicBrainz failure) -- continuing with artist/song matches only',
-            { label: 'Music', message: e.message }
+            { label: 'Music', errorMessage: e.message }
           );
           return [];
         }),
         deezer.searchTracks(query, 25).catch((e) => {
           logger.warn(
             'Song matching unavailable for this search (Deezer failure) -- continuing with artist/album matches only',
-            { label: 'Music', message: e.message }
+            { label: 'Music', errorMessage: e.message }
           );
           return [];
         }),
@@ -585,7 +585,7 @@ musicRoutes.get('/search', async (req, res, next) => {
   } catch (e) {
     logger.error('Failed to search MusicBrainz', {
       label: 'Music',
-      message: e.message,
+      errorMessage: e.message,
     });
     next({ status: 500, message: 'Failed to search for artists' });
   }
@@ -622,7 +622,7 @@ musicRoutes.get('/resolve', async (req, res, next) => {
     logger.error('Failed to resolve an artist name to a MusicBrainz id', {
       label: 'Music',
       name,
-      message: e.message,
+      errorMessage: e.message,
     });
     next({ status: 500, message: 'Failed to resolve artist' });
   }
@@ -674,7 +674,7 @@ musicRoutes.get('/resolve-album', async (req, res, next) => {
       label: 'Music',
       artistMbid,
       title,
-      message: e.message,
+      errorMessage: e.message,
     });
     next({ status: 500, message: 'Failed to resolve album' });
   }
@@ -703,7 +703,7 @@ musicRoutes.get<{ mbid: string }>('/artist/:mbid', async (req, res, next) => {
         // whether this artist has already been added.
         logger.warn('Failed to check Lidarr for an existing artist', {
           label: 'Music',
-          message: e.message,
+          errorMessage: e.message,
         });
       }
     }
@@ -744,7 +744,7 @@ musicRoutes.get<{ mbid: string }>('/artist/:mbid', async (req, res, next) => {
   } catch (e) {
     logger.error('Failed to retrieve MusicBrainz artist', {
       label: 'Music',
-      message: e.message,
+      errorMessage: e.message,
     });
     next({ status: 500, message: 'Failed to retrieve artist' });
   }
@@ -897,7 +897,7 @@ musicRoutes.post(
     } catch (e) {
       logger.error('Failed to request artist/album via Lidarr', {
         label: 'Music',
-        message: e.message,
+        errorMessage: e.message,
       });
       next({ status: 500, message: 'Failed to add artist/album to Lidarr' });
     }

@@ -29,6 +29,21 @@ import { Router } from 'express';
 
 const musicRoutes = Router();
 
+// One shared instance for every route below, instead of a fresh
+// `new MusicBrainzAPI()` per request. MusicBrainzAPI's 1-request/sec rate
+// limit lives on the axios instance it wraps -- a limiter that's local to
+// whichever MusicBrainzAPI object made the call, not global across this
+// whole Seerr process. A fresh instance per request means a fresh,
+// independent 1/sec budget each time, so several route calls firing close
+// together (a search, then a click that chains /resolve into
+// /resolve-album) could each burst their own request to musicbrainz.org at
+// nearly the same moment -- well above the ~1/sec per IP MusicBrainz's own
+// servers actually tolerate, which is exactly what was producing the
+// intermittent 503s seen in practice. Reusing one instance means every
+// MusicBrainz call this server makes, across every route and every
+// request, queues through the same limiter.
+const musicbrainz = new MusicBrainzAPI();
+
 function getDefaultLidarr() {
   const settings = getSettings();
   const lidarrSettings =
@@ -179,7 +194,6 @@ musicRoutes.get('/search', async (req, res, next) => {
   const full = req.query.full === '1';
 
   try {
-    const musicbrainz = new MusicBrainzAPI();
     const artists = await musicbrainz.searchArtists(query);
 
     const artistCandidates: MusicSearchCandidate[] = artists.map(
@@ -375,7 +389,6 @@ musicRoutes.get('/resolve', async (req, res, next) => {
   }
 
   try {
-    const musicbrainz = new MusicBrainzAPI();
     const results = await musicbrainz.searchArtists(name);
     const match = results[0];
 
@@ -415,7 +428,6 @@ musicRoutes.get('/resolve-album', async (req, res, next) => {
   }
 
   try {
-    const musicbrainz = new MusicBrainzAPI();
     // A generic album title can tie many artists' releases at the same
     // relevance score, same problem /search's song-matching exists to work
     // around -- so this doesn't just take MusicBrainz's top hit, it takes
@@ -452,7 +464,6 @@ musicRoutes.get('/resolve-album', async (req, res, next) => {
 
 musicRoutes.get<{ mbid: string }>('/artist/:mbid', async (req, res, next) => {
   try {
-    const musicbrainz = new MusicBrainzAPI();
     const artist = await musicbrainz.getArtist(req.params.mbid);
 
     const fanarttv = new FanartTvAPI();

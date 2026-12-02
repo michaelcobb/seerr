@@ -5739,6 +5739,29 @@ paths:
       responses:
         '200':
           description: OK
+  /music/resolve:
+    get:
+      summary: Resolve an artist name to a MusicBrainz id
+      description: >-
+        Looks up the best-matching MusicBrainz artist for a plain name (not a
+        search query) and returns its id. Used to resolve a music search's
+        "pending" matches -- a song found via Deezer whose artist wasn't
+        already known from the plain artist-name search -- lazily, only when
+        that specific result is clicked or requested.
+      tags:
+        - music
+      parameters:
+        - in: query
+          name: name
+          required: true
+          schema:
+            type: string
+            example: 'Kanye West'
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: No MusicBrainz artist matches that name
   /music/artist/{mbid}:
     get:
       summary: Get artist details

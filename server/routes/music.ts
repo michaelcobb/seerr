@@ -82,10 +82,20 @@ interface MusicSearchCandidate {
   // treats its mere presence as outranking any MusicBrainz score.
   popularity?: number;
   // Full MusicBrainz artist detail (type/country/life-span/disambiguation).
-  // Populated for a direct artist-name hit and for a Deezer-resolved song
-  // match (both come from a MusicBrainz artist-search result); a plain
-  // album match only ever has an artist-credit's id/name/disambiguation.
+  // Populated for a direct artist-name hit and for a song match whose
+  // artist was already known from that same direct search; a plain album
+  // match only ever has an artist-credit's id/name/disambiguation, and a
+  // pending song match (see below) has none of this yet.
   artist?: MusicBrainzArtist;
+  // True for a song match whose Deezer artist isn't one /search already
+  // knew about from the plain artist-name search, so it has no MusicBrainz
+  // id yet -- artistId is a synthetic `pending:<name>` placeholder in that
+  // case, and resolveName carries the Deezer artist name the client
+  // resolves against GET /music/resolve, on demand, only when the person
+  // actually clicks into that card or hits Request (see that route for
+  // why this is deferred rather than done here).
+  pendingResolve?: boolean;
+  resolveName?: string;
 }
 
 // The credited artist an album match should link back to and be
@@ -193,14 +203,18 @@ musicRoutes.get('/search', async (req, res, next) => {
       // popularity, where MusicBrainz's text search -- buried in thousands
       // of same-named ties -- could not. Its artist ids aren't
       // MusicBrainz's, though, and Lidarr can only request by a MusicBrainz
-      // id, so each distinct artist among Deezer's results (its single
-      // highest-ranked track stands in for all of them) is resolved to
-      // one: reusing the plain artist-name search above when it already
-      // covers them, and otherwise asking MusicBrainz by name directly.
-      // That direct lookup runs one at a time, not in parallel --
-      // MusicBrainz's rate limit (~1/sec) is shared across every call this
-      // search makes, and this is a deliberate one-off action that can
-      // afford the extra second or two, not the live per-keystroke path.
+      // id -- but that id is only actually needed once someone clicks into
+      // an artist or hits Request, not to show the search results
+      // themselves. So resolving it here, eagerly, for every song match
+      // was pure wasted latency: a sequential, rate-limited MusicBrainz
+      // call (~1/sec, shared across this whole request) per distinct
+      // artist, live-measured at 7-9+ seconds for a single search. Instead,
+      // a song candidate reuses the plain artist-name search's result for
+      // free when it already covers that artist (no extra call at all),
+      // and otherwise ships as "pending" -- shown immediately with Deezer's
+      // own name, resolved to a MusicBrainz id lazily by the client (GET
+      // /music/resolve, below) only on that one card's first click or
+      // Request.
       const knownArtistsByName = new Map<string, MusicBrainzArtist>();
       for (const artist of artists) {
         knownArtistsByName.set(normalizeForDeezerLookup(artist.name), artist);
@@ -218,56 +232,31 @@ musicRoutes.get('/search', async (req, res, next) => {
         }
       }
 
-      // Only the handful most likely to be what the search actually means
-      // get resolved against MusicBrainz -- each one not already known is a
-      // sequential, rate-limited call (see above), so resolving all of a
-      // 25-track search's distinct artists can turn a one-off search into a
-      // double-digit-second wait. Capping to the most popular few keeps
-      // that bounded without losing anything that would realistically have
-      // shown up in the final top-20 anyway: compareCandidates ranks a
-      // Deezer-confirmed match ahead of plain MusicBrainz ties regardless,
-      // so an artist too far down this list to make the cut wouldn't have
-      // displaced anything either way.
-      const DEEZER_RESOLVE_LIMIT = 5;
-      const topTracksToResolve = Array.from(bestTrackByArtist.values())
-        .sort((a, b) => b.rank - a.rank)
-        .slice(0, DEEZER_RESOLVE_LIMIT);
-
       const songCandidates: MusicSearchCandidate[] = [];
-      for (const track of topTracksToResolve) {
-        const key = normalizeForDeezerLookup(track.artist.name);
-        let mbArtist = knownArtistsByName.get(key);
-        if (!mbArtist) {
-          try {
-            const results = await musicbrainz.searchArtists(
-              track.artist.name
-            );
-            mbArtist = results[0];
-          } catch (e) {
-            logger.warn(
-              'Failed to resolve a Deezer artist to a MusicBrainz id',
-              {
-                label: 'Music',
-                artist: track.artist.name,
-                message: e.message,
-              }
-            );
-            continue;
-          }
+      for (const [key, track] of bestTrackByArtist) {
+        const mbArtist = knownArtistsByName.get(key);
+        if (mbArtist) {
+          songCandidates.push({
+            artistId: mbArtist.id,
+            artistName: mbArtist.name,
+            score: mbArtist.score ?? 0,
+            matchType: 'song',
+            matchTitle: track.title,
+            popularity: track.rank,
+            artist: mbArtist,
+          });
+        } else {
+          songCandidates.push({
+            artistId: `pending:${key}`,
+            artistName: track.artist.name,
+            score: 0,
+            matchType: 'song',
+            matchTitle: track.title,
+            popularity: track.rank,
+            pendingResolve: true,
+            resolveName: track.artist.name,
+          });
         }
-        // MusicBrainz genuinely has nothing under this name -- Lidarr
-        // couldn't request it anyway, so there's no candidate to show.
-        if (!mbArtist) continue;
-
-        songCandidates.push({
-          artistId: mbArtist.id,
-          artistName: mbArtist.name,
-          score: mbArtist.score ?? 0,
-          matchType: 'song',
-          matchTitle: track.title,
-          popularity: track.rank,
-          artist: mbArtist,
-        });
       }
 
       candidates = [
@@ -287,14 +276,19 @@ musicRoutes.get('/search', async (req, res, next) => {
       fanarttv.hasApiKey
         ? await Promise.all(
             top.map((candidate) =>
-              lookupArtistImages(fanarttv, candidate.artistId)
+              // A pending candidate has no real MusicBrainz id yet, and
+              // Fanart.tv is keyed by one -- nothing to look up until the
+              // client resolves it (see GET /music/resolve).
+              candidate.pendingResolve
+                ? Promise.resolve({})
+                : lookupArtistImages(fanarttv, candidate.artistId)
             )
           )
         : top.map(() => ({}));
 
     return res.status(200).json({
       results: top.map((candidate, i) => ({
-        mbid: candidate.artistId,
+        mbid: candidate.pendingResolve ? null : candidate.artistId,
         name: candidate.artistName,
         type: candidate.artist?.type,
         disambiguation: candidate.artist?.disambiguation,
@@ -305,6 +299,11 @@ musicRoutes.get('/search', async (req, res, next) => {
         // "Album: Homecoming") when it wasn't their own name that matched.
         matchType: candidate.matchType,
         matchTitle: candidate.matchTitle,
+        // See the pendingResolve field comment on MusicSearchCandidate --
+        // the client resolves this to a real mbid (GET /music/resolve)
+        // only if and when this particular card is clicked or requested.
+        pendingResolve: !!candidate.pendingResolve,
+        resolveName: candidate.resolveName,
       })),
     });
   } catch (e) {
@@ -313,6 +312,44 @@ musicRoutes.get('/search', async (req, res, next) => {
       message: e.message,
     });
     next({ status: 500, message: 'Failed to search for artists' });
+  }
+});
+
+// Resolves a plain artist name to a MusicBrainz id -- the other half of
+// /search's "pending" song matches (see MusicSearchCandidate.pendingResolve
+// above). Deliberately separate from /search itself: this is the one
+// MusicBrainz call a pending card actually needs, done once, only for the
+// specific card someone clicks into or requests, rather than eagerly for
+// every song match /search returns.
+musicRoutes.get('/resolve', async (req, res, next) => {
+  const name = (req.query.name as string | undefined) ?? '';
+  if (!name.trim()) {
+    return next({
+      status: 400,
+      message: 'A name to resolve is required.',
+    });
+  }
+
+  try {
+    const musicbrainz = new MusicBrainzAPI();
+    const results = await musicbrainz.searchArtists(name);
+    const match = results[0];
+
+    if (!match) {
+      return next({
+        status: 404,
+        message: 'MusicBrainz has no artist matching that name.',
+      });
+    }
+
+    return res.status(200).json({ mbid: match.id, name: match.name });
+  } catch (e) {
+    logger.error('Failed to resolve an artist name to a MusicBrainz id', {
+      label: 'Music',
+      name,
+      message: e.message,
+    });
+    next({ status: 500, message: 'Failed to resolve artist' });
   }
 });
 

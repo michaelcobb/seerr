@@ -45,6 +45,84 @@ const musicRoutes = Router();
 // request, queues through the same limiter.
 const musicbrainz = new MusicBrainzAPI();
 
+// Lidarr's own post-add pipeline for a brand-new artist (refresh metadata,
+// download cover art, scan disk, then -- per Lidarr's own logs --
+// "ArtistScannedHandler: performing post-add actions") finishes well after
+// POST /artist itself returns, and well after this artist's album list
+// first appears (what the retry loop above waits for) -- live-observed:
+// setting monitored states right after that album list shows up still got
+// silently reverted back to the artist's original addOptions a bit later,
+// apparently by that slower pipeline re-applying them once it actually
+// finishes. There's no API-visible signal for exactly when that finishes,
+// so rather than guess a single delay, this re-applies the same fix-up
+// (ensure the artist is monitored, unmonitor everything except the
+// requested album, monitor + search that one album) a few more times on a
+// short delay after the first, synchronous pass -- fire-and-forget, not
+// blocking the response the person is waiting on.
+async function applyAlbumOnlyMonitoring(
+  lidarr: { api: LidarrAPI },
+  artistId: number,
+  albumMbid: string,
+  { unmonitorOthers }: { unmonitorOthers: boolean }
+): Promise<LidarrAlbum | undefined> {
+  const lidarrArtist = await lidarr.api.getArtist(artistId);
+  if (!lidarrArtist.monitored) {
+    await lidarr.api.setArtistMonitored(lidarrArtist, true);
+  }
+
+  const albums = await lidarr.api.getAlbums(artistId);
+  const album = albums.find((a) => a.foreignAlbumId === albumMbid);
+  if (!album) {
+    return undefined;
+  }
+
+  if (unmonitorOthers) {
+    const otherAlbumIds = albums
+      .filter((a) => a.id !== album.id)
+      .map((a) => a.id);
+    if (otherAlbumIds.length) {
+      await lidarr.api.monitorAlbums(otherAlbumIds, false);
+    }
+  }
+
+  await lidarr.api.monitorAlbums([album.id], true);
+  await lidarr.api.searchAlbums([album.id]);
+
+  return album;
+}
+
+function scheduleAlbumMonitoringReassert(
+  lidarr: { api: LidarrAPI },
+  artistId: number,
+  albumMbid: string,
+  delayMs: number
+) {
+  setTimeout(() => {
+    applyAlbumOnlyMonitoring(lidarr, artistId, albumMbid, {
+      unmonitorOthers: true,
+    })
+      .then((album) => {
+        logger.info('Album request: delayed re-assert of monitoring', {
+          label: 'Music',
+          artistId,
+          albumMbid,
+          delayMs,
+          found: !!album,
+          monitored: album?.monitored,
+        });
+      })
+      .catch((e) => {
+        logger.warn('Album request: delayed re-assert failed', {
+          label: 'Music',
+          artistId,
+          albumMbid,
+          delayMs,
+          message: e.message,
+        });
+      });
+  }, delayMs).unref();
+}
+
 function getDefaultLidarr() {
   const settings = getSettings();
   const lidarrSettings =
@@ -614,10 +692,7 @@ musicRoutes.post(
       // (live-observed: the very first request after adding a brand-new
       // artist 404'd here, then a same-second retry succeeded once
       // Lidarr's refresh had caught up). Poll briefly instead of making
-      // the person click Request twice to get the same effect. This also
-      // doubles as waiting out that same background job before the
-      // monitored-flag fix-up below, which it turned out to be clobbering
-      // (see that comment).
+      // the person click Request twice to get the same effect.
       const ALBUM_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
       let albums: LidarrAlbum[] = [];
       for (const delayMs of ALBUM_LIST_RETRY_DELAYS_MS) {
@@ -626,7 +701,26 @@ musicRoutes.post(
         if (albums.length) break;
       }
 
-      const album = albums.find((a) => a.foreignAlbumId === albumId);
+      const existingAlbum = albums.find((a) => a.foreignAlbumId === albumId);
+
+      if (!existingAlbum) {
+        return next({
+          status: 404,
+          message: "Lidarr's metadata provider has no match for this album",
+        });
+      }
+
+      if (!isNewArtist && existingAlbum.monitored) {
+        // Already monitored -- nothing to do, just report current state.
+        return res.status(200).json({ alreadyAdded: true });
+      }
+
+      const album = await applyAlbumOnlyMonitoring(
+        lidarr,
+        artistId,
+        albumId,
+        { unmonitorOthers: isNewArtist }
+      );
 
       if (!album) {
         return next({
@@ -635,83 +729,17 @@ musicRoutes.post(
         });
       }
 
-      // Lidarr only ever searches a monitored artist's albums -- even for
-      // an explicit, per-album AlbumSearch command below -- and its own
-      // POST /artist doesn't reliably honor a top-level monitored: true
-      // alongside addOptions.monitor: 'none' (the artist can come back
-      // unmonitored regardless of what was sent). Re-check/fix it up
-      // explicitly rather than trust either addArtist's response or an
-      // artist that already existed in Lidarr for some other reason.
-      //
-      // Done here, AFTER the album-list poll above, not right after
-      // addArtist -- live-observed: setting it immediately after
-      // addArtist (before the poll) got silently reverted back to
-      // unmonitored every time, apparently by the same background
-      // metadata-refresh job that poll is waiting out. By the time the
-      // album list has shown up, that job should actually be done, so
-      // this fix-up is far less likely to get raced and overwritten.
-      const lidarrArtist = await lidarr.api.getArtist(artistId);
-      logger.info('Album request: artist monitored state before fix-up', {
-        label: 'Music',
-        artistId,
-        monitored: lidarrArtist.monitored,
-      });
-      if (!lidarrArtist.monitored) {
-        const updated = await lidarr.api.setArtistMonitored(
-          lidarrArtist,
-          true
-        );
-        logger.info('Album request: setArtistMonitored response', {
-          label: 'Music',
-          artistId,
-          monitored: updated.monitored,
-        });
-      }
-
       if (isNewArtist) {
-        // addOptions.monitor: 'none' on addArtist above isn't reliably
-        // honored either -- live-observed: a freshly-added artist came
-        // back with every album already monitored, which triggered
-        // Lidarr's own automatic missing-album search across the whole
-        // discography instead of just this one. Rather than trust that
-        // option, force the final state explicitly: only the requested
-        // album monitored, nothing else. Only done for an artist we
-        // ourselves just added -- an artist that already existed may have
-        // its own, intentional monitoring elsewhere that this must not
-        // clobber.
-        const otherAlbumIds = albums
-          .filter((a) => a.id !== album.id)
-          .map((a) => a.id);
-        if (otherAlbumIds.length) {
-          await lidarr.api.monitorAlbums(otherAlbumIds, false);
-        }
-      } else if (album.monitored) {
-        // Already monitored -- nothing to do, just report current state.
-        return res.status(200).json({ alreadyAdded: true });
+        // The first, synchronous pass above can still lose a race against
+        // Lidarr's own slower post-add pipeline (metadata refresh, cover
+        // art, disk scan, then its "post-add actions" step) -- live-
+        // observed reverting this same fix-up back to the artist's
+        // original addOptions sometime after it finished. Re-apply it a
+        // couple more times on a delay, well after the response the
+        // person is waiting on.
+        scheduleAlbumMonitoringReassert(lidarr, artistId, albumId, 20_000);
+        scheduleAlbumMonitoringReassert(lidarr, artistId, albumId, 60_000);
       }
-
-      await lidarr.api.monitorAlbums([album.id], true);
-      await lidarr.api.searchAlbums([album.id]);
-
-      // Diagnostic re-check: confirms whether the state actually stuck by
-      // the time this request finishes, as opposed to Lidarr reporting
-      // success on each individual call while something -- a background
-      // job, or Lidarr itself not persisting these PUTs the way its API
-      // implies -- reverts it shortly after. Temporary, pending a second
-      // report that the artist/album still come back unmonitored despite
-      // every step here logging success.
-      const [finalArtist, finalAlbums] = await Promise.all([
-        lidarr.api.getArtist(artistId),
-        lidarr.api.getAlbums(artistId),
-      ]);
-      const finalAlbum = finalAlbums.find((a) => a.id === album.id);
-      logger.info('Album request: final state right before responding', {
-        label: 'Music',
-        artistId,
-        artistMonitored: finalArtist.monitored,
-        albumId: album.id,
-        albumMonitored: finalAlbum?.monitored,
-      });
 
       logger.info(
         `Requested album "${album.title}" by "${lookup.artistName}" via Lidarr`,

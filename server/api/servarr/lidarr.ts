@@ -88,6 +88,58 @@ class LidarrAPI extends ServarrBase<Record<string, never>> {
   };
 
   /**
+   * A single artist as Lidarr's own database currently has it (not the
+   * metadata-provider lookup shape) -- used to re-check/fix up its
+   * `monitored` flag for an album-level request (see setArtistMonitored).
+   */
+  public getArtist = async (artistId: number): Promise<LidarrArtist> => {
+    try {
+      const response = await this.axios.get<LidarrArtist>(
+        `/artist/${artistId}`
+      );
+
+      return response.data;
+    } catch (e) {
+      throw new Error(`[Lidarr] Failed to retrieve artist: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /**
+   * Flips the artist-level monitored flag. Lidarr's manual/automatic album
+   * search only ever runs for a monitored artist -- an explicit per-album
+   * AlbumSearch command (see searchAlbums below) is no exception -- so an
+   * album/song request needs this true even though it deliberately leaves
+   * the artist's *other* albums unmonitored (addArtist's monitor: 'none').
+   * Lidarr's own POST /artist appears to not always honor a top-level
+   * monitored: true passed alongside addOptions.monitor: 'none' -- the
+   * newly-created artist can come back unmonitored regardless -- so this is
+   * called unconditionally for an album-level request rather than trusted
+   * to have already taken at creation time. Lidarr's PUT /artist expects
+   * the full resource, so this takes (and returns) the whole artist object,
+   * not just the flag.
+   */
+  public setArtistMonitored = async (
+    artist: LidarrArtist,
+    monitored: boolean
+  ): Promise<LidarrArtist> => {
+    try {
+      const response = await this.axios.put<LidarrArtist>(
+        `/artist/${artist.id}`,
+        { ...artist, monitored }
+      );
+
+      return response.data;
+    } catch (e) {
+      throw new Error(
+        `[Lidarr] Failed to update artist monitored status: ${e.message}`,
+        { cause: e }
+      );
+    }
+  };
+
+  /**
    * Looks up an artist by MusicBrainz ID via Lidarr's own metadata-provider
    * lookup (Lidarr accepts `lidarr:<mbid>` as a search term for an exact
    * match). Returns undefined if Lidarr's metadata provider has nothing for

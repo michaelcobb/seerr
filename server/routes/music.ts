@@ -606,6 +606,18 @@ musicRoutes.post(
         artistId = added.id;
       }
 
+      // Lidarr only ever searches a monitored artist's albums -- even for
+      // an explicit, per-album AlbumSearch command below -- and its own
+      // POST /artist doesn't reliably honor a top-level monitored: true
+      // alongside addOptions.monitor: 'none' (the artist can come back
+      // unmonitored regardless of what was sent). Re-check/fix it up
+      // explicitly rather than trust either addArtist's response or an
+      // artist that already existed in Lidarr for some other reason.
+      const lidarrArtist = await lidarr.api.getArtist(artistId);
+      if (!lidarrArtist.monitored) {
+        await lidarr.api.setArtistMonitored(lidarrArtist, true);
+      }
+
       const albums = await lidarr.api.getAlbums(artistId);
       const album = albums.find((a) => a.foreignAlbumId === albumId);
 

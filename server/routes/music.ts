@@ -129,116 +129,6 @@ function scheduleAlbumMonitoringReassert(
   }, delayMs).unref();
 }
 
-// How many of an artist's MusicBrainz aliases (a former stage name, say) to
-// give Lidarr's indexer search a turn under, beside its own canonical name.
-// Lidarr's ReleaseSearchService only ever builds its query from the one
-// name Lidarr itself has stored for an artist -- confirmed against Lidarr's
-// own ArtistResource schema, there's no alias/alternate-name field on it at
-// all -- so an artist indexers only recognize under an old name (Kanye West
-// -> Ye) can come up completely empty under the current one, with no API
-// lever to pass Lidarr a second name to try. Capped at 1: each pass means
-// briefly renaming the artist and firing another full indexer search, and
-// this already risks worsening indexer rate-limiting a single album
-// request can trigger on its own (live-observed: Prowlarr 429s from just
-// the canonical search's own retries).
-const ALIAS_SEARCH_LIMIT = 1;
-
-// How long to leave the artist renamed to an alias before reverting it --
-// /command only queues the search and returns immediately, it doesn't wait
-// for indexers to actually respond, so this is a guess at a reasonable
-// window rather than a real completion signal (the same limitation
-// scheduleAlbumMonitoringReassert's fixed delays above already live with).
-const ALIAS_SEARCH_WINDOW_MS = 8_000;
-
-// Gives Lidarr's indexer search a second try under one of the artist's
-// MusicBrainz aliases, for an artist indexers may only recognize by a
-// former or alternate name. Briefly renames the artist, fires the search,
-// then renames it back once the search has had its window -- fire-and-
-// forget, always run on a delay after the canonical search (plain
-// searchAlbums, inside applyAlbumOnlyMonitoring) has already had its own
-// turn, so the two searches don't contend for the exact same indexer
-// window. Errors are logged, never surfaced to the person waiting on the
-// original request -- this is a best-effort extra chance, not something
-// the request should ever fail over.
-async function searchAlbumUnderBestAlias(
-  lidarr: { api: LidarrAPI },
-  musicbrainz: MusicBrainzAPI,
-  artistId: number,
-  artistMbid: string,
-  lidarrAlbumId: number
-): Promise<void> {
-  const aliases = await musicbrainz.getArtistAliases(artistMbid);
-  if (!aliases.length) {
-    return;
-  }
-
-  const artist = await lidarr.api.getArtist(artistId);
-  const alias = aliases
-    .filter((name) => name.toLowerCase() !== artist.artistName.toLowerCase())
-    .slice(0, ALIAS_SEARCH_LIMIT)[0];
-
-  if (!alias) {
-    return;
-  }
-
-  const originalName = artist.artistName;
-
-  try {
-    await lidarr.api.renameArtist(artist, alias);
-    logger.info(
-      `Album request: searching under alias "${alias}" (normally "${originalName}")`,
-      { label: 'Music', artistId, lidarrAlbumId, alias }
-    );
-    await lidarr.api.searchAlbums([lidarrAlbumId]);
-  } finally {
-    // Always try to revert, even if the rename or search above threw --
-    // leaving the artist stuck under the alias name is worse than a failed
-    // extra search pass.
-    await new Promise((r) => setTimeout(r, ALIAS_SEARCH_WINDOW_MS));
-    try {
-      const current = await lidarr.api.getArtist(artistId);
-      await lidarr.api.renameArtist(current, originalName);
-    } catch (e) {
-      logger.error(
-        'Failed to revert artist name after an alias search pass -- it may still show the alias name in Lidarr until fixed manually',
-        {
-          label: 'Music',
-          artistId,
-          alias,
-          originalName,
-          errorMessage: e.message,
-        }
-      );
-    }
-  }
-}
-
-function scheduleAliasAlbumSearch(
-  lidarr: { api: LidarrAPI },
-  musicbrainz: MusicBrainzAPI,
-  artistId: number,
-  artistMbid: string,
-  lidarrAlbumId: number,
-  delayMs: number
-) {
-  setTimeout(() => {
-    searchAlbumUnderBestAlias(
-      lidarr,
-      musicbrainz,
-      artistId,
-      artistMbid,
-      lidarrAlbumId
-    ).catch((e) => {
-      logger.warn('Alias search pass failed to run', {
-        label: 'Music',
-        artistId,
-        lidarrAlbumId,
-        errorMessage: e.message,
-      });
-    });
-  }, delayMs).unref();
-}
-
 function getDefaultLidarr() {
   const settings = getSettings();
   const lidarrSettings =
@@ -879,14 +769,6 @@ musicRoutes.post(
         scheduleAlbumMonitoringReassert(lidarr, artistId, albumId, 20_000);
         scheduleAlbumMonitoringReassert(lidarr, artistId, albumId, 60_000);
       }
-
-      // Give the artist's MusicBrainz aliases a turn too, on a delay so it
-      // runs after the canonical search just triggered above (inside
-      // applyAlbumOnlyMonitoring) has already gone out to indexers. Not
-      // gated on isNewArtist -- an alias indexers recognize better than the
-      // canonical name is just as relevant when requesting a new album for
-      // an artist Lidarr already has.
-      scheduleAliasAlbumSearch(lidarr, musicbrainz, artistId, mbid, album.id, 5_000);
 
       logger.info(
         `Requested album "${album.title}" by "${lookup.artistName}" via Lidarr`,

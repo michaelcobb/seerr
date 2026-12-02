@@ -1,6 +1,7 @@
 import DeezerAPI, { normalizeForDeezerLookup } from '@server/api/deezer';
 import FanartTvAPI from '@server/api/fanarttv';
 import LidarrAPI from '@server/api/servarr/lidarr';
+import type { LidarrAlbum } from '@server/api/servarr/lidarr';
 import MusicBrainzAPI from '@server/api/musicbrainz';
 import type {
   MusicBrainzArtist,
@@ -591,6 +592,7 @@ musicRoutes.post(
       // already -- an artist newly added for a single song shouldn't have
       // their entire discography searched for.
       let artistId = lookup.id;
+      const isNewArtist = !artistId;
       if (!artistId) {
         const metadataProfiles = await lidarr.api.getMetadataProfiles();
 
@@ -618,7 +620,21 @@ musicRoutes.post(
         await lidarr.api.setArtistMonitored(lidarrArtist, true);
       }
 
-      const albums = await lidarr.api.getAlbums(artistId);
+      // Lidarr populates a freshly-added artist's album list via its own
+      // async metadata refresh, not synchronously within the POST /artist
+      // call above -- calling getAlbums() immediately can come back empty
+      // (live-observed: the very first request after adding a brand-new
+      // artist 404'd here, then a same-second retry succeeded once
+      // Lidarr's refresh had caught up). Poll briefly instead of making
+      // the person click Request twice to get the same effect.
+      const ALBUM_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
+      let albums: LidarrAlbum[] = [];
+      for (const delayMs of ALBUM_LIST_RETRY_DELAYS_MS) {
+        if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        albums = await lidarr.api.getAlbums(artistId);
+        if (albums.length) break;
+      }
+
       const album = albums.find((a) => a.foreignAlbumId === albumId);
 
       if (!album) {
@@ -628,7 +644,24 @@ musicRoutes.post(
         });
       }
 
-      if (album.monitored) {
+      if (isNewArtist) {
+        // addOptions.monitor: 'none' on addArtist above isn't reliably
+        // honored either -- live-observed: a freshly-added artist came
+        // back with every album already monitored, which triggered
+        // Lidarr's own automatic missing-album search across the whole
+        // discography instead of just this one. Rather than trust that
+        // option, force the final state explicitly: only the requested
+        // album monitored, nothing else. Only done for an artist we
+        // ourselves just added -- an artist that already existed may have
+        // its own, intentional monitoring elsewhere that this must not
+        // clobber.
+        const otherAlbumIds = albums
+          .filter((a) => a.id !== album.id)
+          .map((a) => a.id);
+        if (otherAlbumIds.length) {
+          await lidarr.api.monitorAlbums(otherAlbumIds, false);
+        }
+      } else if (album.monitored) {
         // Already monitored -- nothing to do, just report current state.
         return res.status(200).json({ alreadyAdded: true });
       }

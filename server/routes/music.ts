@@ -6,7 +6,6 @@ import type {
   MusicBrainzArtist,
   MusicBrainzArtistCredit,
   MusicBrainzReleaseGroupSearchResult,
-  MusicBrainzRecordingSearchResult,
 } from '@server/api/musicbrainz';
 import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
@@ -68,23 +67,29 @@ async function lookupArtistImages(
 }
 
 // One candidate artist to show a card for, with the best-scoring reason it
-// matched the query -- a direct artist-name hit, or one of their albums or
-// songs. mergeMusicSearchResults produces these; the /search route below
-// fills in the rest (image, formatted fields) for the final response.
+// matched the query -- a direct artist-name hit, an album, or a song. The
+// /search route below builds these directly from each source and fills in
+// the rest (image, formatted fields) for the final response.
 interface MusicSearchCandidate {
   artistId: string;
   artistName: string;
   score: number;
   matchType: 'artist' | 'album' | 'song';
   matchTitle?: string;
-  // Only ever populated from a direct artist hit -- a release-group/
-  // recording's artist-credit carries just id/name/sort-name/
-  // disambiguation, not type/country/life-span (see mergeMusicSearchResults).
+  // Deezer's popularity rank for the matched song (see the song-matching
+  // fan-out in the /search route below). Undefined for a plain MusicBrainz
+  // artist/album match, which has no such signal -- compareCandidates
+  // treats its mere presence as outranking any MusicBrainz score.
+  popularity?: number;
+  // Full MusicBrainz artist detail (type/country/life-span/disambiguation).
+  // Populated for a direct artist-name hit and for a Deezer-resolved song
+  // match (both come from a MusicBrainz artist-search result); a plain
+  // album match only ever has an artist-credit's id/name/disambiguation.
   artist?: MusicBrainzArtist;
 }
 
-// The credited artist a release-group/recording match should link back to
-// and be requestable as -- the first artist-credit entry, same convention
+// The credited artist an album match should link back to and be
+// requestable as -- the first artist-credit entry, same convention
 // MusicBrainz's own web search uses for a multi-artist credit (a feat./
 // collab still shows under its primary/first-listed artist).
 function primaryCreditedArtist(
@@ -93,185 +98,186 @@ function primaryCreditedArtist(
   return credits?.[0]?.artist;
 }
 
-/**
- * Merges MusicBrainz's three separate, independently-ranked search result
- * sets (artists, albums, songs) into one list of artist cards, each
- * labeled with whichever match -- its own name, an album, or a song -- was
- * the most relevant reason it showed up. An artist found through more than
- * one of these (e.g. an artist whose own name AND one of their albums both
- * match) gets exactly one card, keeping its single highest-scoring match.
- */
-function mergeMusicSearchResults(
-  artists: MusicBrainzArtist[],
-  releaseGroups: MusicBrainzReleaseGroupSearchResult[],
-  recordings: MusicBrainzRecordingSearchResult[]
+// Ranks candidates against each other, preferring a confirmed-popular
+// Deezer match over MusicBrainz's own text-relevance score. MusicBrainz
+// has no notion of fame, so a generic query ties many artists/albums at
+// the same score; a Deezer `popularity` figure is a much stronger signal
+// when it's there, but it's never required -- a candidate without one
+// just falls back to its MusicBrainz score, exactly as before this existed.
+function compareCandidates(
+  a: MusicSearchCandidate,
+  b: MusicSearchCandidate
+): number {
+  if (a.popularity !== undefined && b.popularity !== undefined) {
+    return b.popularity - a.popularity;
+  }
+  if (a.popularity !== undefined) return -1;
+  if (b.popularity !== undefined) return 1;
+  return b.score - a.score;
+}
+
+// Keeps exactly one card per artist -- their single best candidate, by
+// compareCandidates -- then returns them all in final display order.
+function pickBestPerArtist(
+  candidates: MusicSearchCandidate[]
 ): MusicSearchCandidate[] {
   const byArtistId = new Map<string, MusicSearchCandidate>();
-
-  function consider(candidate: MusicSearchCandidate) {
+  for (const candidate of candidates) {
     const existing = byArtistId.get(candidate.artistId);
-    if (!existing || candidate.score > existing.score) {
+    if (!existing || compareCandidates(candidate, existing) < 0) {
       byArtistId.set(candidate.artistId, candidate);
     }
   }
-
-  for (const artist of artists) {
-    consider({
-      artistId: artist.id,
-      artistName: artist.name,
-      score: artist.score ?? 0,
-      matchType: 'artist',
-      artist,
-    });
-  }
-
-  for (const releaseGroup of releaseGroups) {
-    const credited = primaryCreditedArtist(releaseGroup['artist-credit']);
-    if (!credited) continue;
-    consider({
-      artistId: credited.id,
-      artistName: credited.name,
-      score: releaseGroup.score ?? 0,
-      matchType: 'album',
-      matchTitle: releaseGroup.title,
-    });
-  }
-
-  for (const recording of recordings) {
-    const credited = primaryCreditedArtist(recording['artist-credit']);
-    if (!credited) continue;
-    consider({
-      artistId: credited.id,
-      artistName: credited.name,
-      score: recording.score ?? 0,
-      matchType: 'song',
-      matchTitle: recording.title,
-    });
-  }
-
-  return Array.from(byArtistId.values()).sort((a, b) => b.score - a.score);
-}
-
-// Re-ranks merged candidates using Deezer's popularity-based `rank`
-// (buildPopularityIndex in deezer.ts) as a tie-breaker ahead of
-// MusicBrainz's own text-relevance score. MusicBrainz has no notion of
-// fame, so for a generic query like "homecoming" dozens of candidates can
-// tie on score; without this, which 20 survive the final slice is
-// essentially arbitrary and can easily drop the one everyone actually
-// means. A candidate Deezer can't confirm (no popularity hit) keeps its
-// place in the plain by-score ordering -- this only ever promotes a
-// confirmed-popular match, never demotes anything.
-function applyPopularityBoost(
-  candidates: MusicSearchCandidate[],
-  popularity: {
-    byTrack: Map<string, number>;
-    byAlbum: Map<string, number>;
-    byArtist: Map<string, number>;
-  }
-): MusicSearchCandidate[] {
-  const withRank = candidates.map((candidate) => {
-    const artistKey = normalizeForDeezerLookup(candidate.artistName);
-    let rank: number | undefined;
-
-    if (candidate.matchType === 'song' && candidate.matchTitle) {
-      rank = popularity.byTrack.get(
-        `${artistKey}|${normalizeForDeezerLookup(candidate.matchTitle)}`
-      );
-    } else if (candidate.matchType === 'album' && candidate.matchTitle) {
-      rank = popularity.byAlbum.get(
-        `${artistKey}|${normalizeForDeezerLookup(candidate.matchTitle)}`
-      );
-    } else {
-      rank = popularity.byArtist.get(artistKey);
-    }
-
-    return { candidate, rank };
-  });
-
-  withRank.sort((a, b) => {
-    // Both confirmed popular: more popular first.
-    if (a.rank !== undefined && b.rank !== undefined) return b.rank - a.rank;
-    // Only one confirmed popular: it wins outright, regardless of MB score.
-    if (a.rank !== undefined) return -1;
-    if (b.rank !== undefined) return 1;
-    // Neither confirmed: fall back to MusicBrainz's own relevance score.
-    return b.candidate.score - a.candidate.score;
-  });
-
-  return withRank.map(({ candidate }) => candidate);
+  return Array.from(byArtistId.values()).sort(compareCandidates);
 }
 
 musicRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
-  // Album/song matching (the release-group/recording fan-out below) is
-  // opt-in via ?full=1, used only for a deliberate, one-off search (Enter,
-  // the search icon, or a manual refresh) -- never the default live,
-  // per-keystroke path. A prior version of this route always fanned out to
-  // all three MusicBrainz endpoints on every call and was reverted after
-  // live testing showed MusicBrainz's own search-server throttling kicking
-  // in hard under that volume (sustained 503s across all three endpoints,
-  // including on a cold first search). Gating it behind an explicit,
-  // infrequent trigger keeps the default path exactly as before (one
-  // MusicBrainz call per search) while still allowing a deeper search when
-  // a person actually commits to one.
+  // Album/song matching below is opt-in via ?full=1, used only for a
+  // deliberate, one-off search (Enter, the search icon, or a manual
+  // refresh) -- never the default live, per-keystroke path. An earlier
+  // version of this route fanned out to MusicBrainz's own recording search
+  // on every full search, but MusicBrainz's search has no popularity
+  // signal: a generic one-word title like "Homecoming" ties thousands of
+  // recordings at the same relevance score (7,365, for that exact query),
+  // so even MusicBrainz's own max page size (100) routinely missed a
+  // well-known song for no reason related to relevance. Deezer's public
+  // search (no API key, and it *does* rank by popularity) finds the right
+  // song immediately, so song-matching below searches Deezer first and
+  // resolves each matching artist to a MusicBrainz id afterwards -- the
+  // one thing Deezer can't provide and Lidarr requires to request anything.
   const full = req.query.full === '1';
 
   try {
     const musicbrainz = new MusicBrainzAPI();
-    let artists: MusicBrainzArtist[] = [];
-    let releaseGroups: MusicBrainzReleaseGroupSearchResult[] = [];
-    let recordings: MusicBrainzRecordingSearchResult[] = [];
-    // byTrack/byAlbum/byArtist all empty when not a full search, or when
-    // Deezer has nothing -- applyPopularityBoost then just falls back to
-    // MusicBrainz's own score ordering, same as before this existed.
-    let popularity: Awaited<ReturnType<DeezerAPI['buildPopularityIndex']>> = {
-      byTrack: new Map(),
-      byAlbum: new Map(),
-      byArtist: new Map(),
-    };
+    const artists = await musicbrainz.searchArtists(query);
+
+    const artistCandidates: MusicSearchCandidate[] = artists.map(
+      (artist) => ({
+        artistId: artist.id,
+        artistName: artist.name,
+        score: artist.score ?? 0,
+        matchType: 'artist',
+        artist,
+      })
+    );
+
+    let candidates: MusicSearchCandidate[] = artistCandidates;
 
     if (full) {
-      // 100 is MusicBrainz's own max per request. Worth asking for here
-      // specifically because this is a deliberate, one-off search (see the
-      // full-gating comment above) and because MusicBrainz's search has no
-      // popularity ranking -- a generic title ties many entries at the same
-      // score, so a well-known match can easily sit outside the first 20
-      // for no reason related to actual relevance. Deezer's popularity
-      // index (fetched alongside, see applyPopularityBoost) is what
-      // actually rescues a well-known match from that tie, rather than
-      // just hoping it's in the wider pool.
-      const FULL_SEARCH_LIMIT = 100;
+      // Album matching stays MusicBrainz-only -- release-groups don't have
+      // anywhere near the same tie problem as individual recordings (far
+      // fewer albums than songs ever share an exact title), and it already
+      // works well.
+      const ALBUM_SEARCH_LIMIT = 100;
       const deezer = new DeezerAPI();
-      [artists, releaseGroups, recordings, popularity] = await Promise.all([
-        musicbrainz.searchArtists(query),
-        musicbrainz.searchReleaseGroups(query, FULL_SEARCH_LIMIT),
-        musicbrainz.searchRecordings(query, FULL_SEARCH_LIMIT),
-        deezer.buildPopularityIndex(query),
+      const [releaseGroups, deezerTracks] = await Promise.all([
+        musicbrainz.searchReleaseGroups(query, ALBUM_SEARCH_LIMIT),
+        deezer.searchTracks(query, 25),
       ]);
-    } else {
-      artists = await musicbrainz.searchArtists(query);
+
+      const albumCandidates: MusicSearchCandidate[] = [];
+      for (const releaseGroup of releaseGroups) {
+        const credited = primaryCreditedArtist(releaseGroup['artist-credit']);
+        if (!credited) continue;
+        albumCandidates.push({
+          artistId: credited.id,
+          artistName: credited.name,
+          score: releaseGroup.score ?? 0,
+          matchType: 'album',
+          matchTitle: releaseGroup.title,
+        });
+      }
+
+      // Deezer's catalog found the right song in moments, ranked by actual
+      // popularity, where MusicBrainz's text search -- buried in thousands
+      // of same-named ties -- could not. Its artist ids aren't
+      // MusicBrainz's, though, and Lidarr can only request by a MusicBrainz
+      // id, so each distinct artist among Deezer's results (its single
+      // highest-ranked track stands in for all of them) is resolved to
+      // one: reusing the plain artist-name search above when it already
+      // covers them, and otherwise asking MusicBrainz by name directly.
+      // That direct lookup runs one at a time, not in parallel --
+      // MusicBrainz's rate limit (~1/sec) is shared across every call this
+      // search makes, and this is a deliberate one-off action that can
+      // afford the extra second or two, not the live per-keystroke path.
+      const knownArtistsByName = new Map<string, MusicBrainzArtist>();
+      for (const artist of artists) {
+        knownArtistsByName.set(normalizeForDeezerLookup(artist.name), artist);
+      }
+
+      const bestTrackByArtist = new Map<
+        string,
+        (typeof deezerTracks)[number]
+      >();
+      for (const track of deezerTracks) {
+        const key = normalizeForDeezerLookup(track.artist.name);
+        const existing = bestTrackByArtist.get(key);
+        if (!existing || track.rank > existing.rank) {
+          bestTrackByArtist.set(key, track);
+        }
+      }
+
+      const songCandidates: MusicSearchCandidate[] = [];
+      for (const [key, track] of bestTrackByArtist) {
+        let mbArtist = knownArtistsByName.get(key);
+        if (!mbArtist) {
+          try {
+            const results = await musicbrainz.searchArtists(
+              track.artist.name
+            );
+            mbArtist = results[0];
+          } catch (e) {
+            logger.warn(
+              'Failed to resolve a Deezer artist to a MusicBrainz id',
+              {
+                label: 'Music',
+                artist: track.artist.name,
+                message: e.message,
+              }
+            );
+            continue;
+          }
+        }
+        // MusicBrainz genuinely has nothing under this name -- Lidarr
+        // couldn't request it anyway, so there's no candidate to show.
+        if (!mbArtist) continue;
+
+        songCandidates.push({
+          artistId: mbArtist.id,
+          artistName: mbArtist.name,
+          score: mbArtist.score ?? 0,
+          matchType: 'song',
+          matchTitle: track.title,
+          popularity: track.rank,
+          artist: mbArtist,
+        });
+      }
+
+      candidates = [
+        ...artistCandidates,
+        ...albumCandidates,
+        ...songCandidates,
+      ];
     }
 
     // Capped the same way searchArtists' own 20-result page was -- bounds
     // how many Fanart.tv lookups fan out below, and keeps the row to a
-    // sensible length -- after merging gives the three result sets a
-    // chance to actually compete on relevance first, rather than just
-    // taking the top 20 of each before anything is comparable.
-    const merged = mergeMusicSearchResults(artists, releaseGroups, recordings);
-    const candidates = applyPopularityBoost(merged, popularity).slice(0, 20);
+    // sensible length.
+    const top = pickBestPerArtist(candidates).slice(0, 20);
 
     const fanarttv = new FanartTvAPI();
     const images: { thumbUrl?: string; backgroundUrl?: string }[] =
       fanarttv.hasApiKey
         ? await Promise.all(
-            candidates.map((candidate) =>
+            top.map((candidate) =>
               lookupArtistImages(fanarttv, candidate.artistId)
             )
           )
-        : candidates.map(() => ({}));
+        : top.map(() => ({}));
 
     return res.status(200).json({
-      results: candidates.map((candidate, i) => ({
+      results: top.map((candidate, i) => ({
         mbid: candidate.artistId,
         name: candidate.artistName,
         type: candidate.artist?.type,

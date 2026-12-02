@@ -1,3 +1,4 @@
+import DeezerAPI, { normalizeForDeezerLookup } from '@server/api/deezer';
 import FanartTvAPI from '@server/api/fanarttv';
 import LidarrAPI from '@server/api/servarr/lidarr';
 import MusicBrainzAPI from '@server/api/musicbrainz';
@@ -151,6 +152,55 @@ function mergeMusicSearchResults(
   return Array.from(byArtistId.values()).sort((a, b) => b.score - a.score);
 }
 
+// Re-ranks merged candidates using Deezer's popularity-based `rank`
+// (buildPopularityIndex in deezer.ts) as a tie-breaker ahead of
+// MusicBrainz's own text-relevance score. MusicBrainz has no notion of
+// fame, so for a generic query like "homecoming" dozens of candidates can
+// tie on score; without this, which 20 survive the final slice is
+// essentially arbitrary and can easily drop the one everyone actually
+// means. A candidate Deezer can't confirm (no popularity hit) keeps its
+// place in the plain by-score ordering -- this only ever promotes a
+// confirmed-popular match, never demotes anything.
+function applyPopularityBoost(
+  candidates: MusicSearchCandidate[],
+  popularity: {
+    byTrack: Map<string, number>;
+    byAlbum: Map<string, number>;
+    byArtist: Map<string, number>;
+  }
+): MusicSearchCandidate[] {
+  const withRank = candidates.map((candidate) => {
+    const artistKey = normalizeForDeezerLookup(candidate.artistName);
+    let rank: number | undefined;
+
+    if (candidate.matchType === 'song' && candidate.matchTitle) {
+      rank = popularity.byTrack.get(
+        `${artistKey}|${normalizeForDeezerLookup(candidate.matchTitle)}`
+      );
+    } else if (candidate.matchType === 'album' && candidate.matchTitle) {
+      rank = popularity.byAlbum.get(
+        `${artistKey}|${normalizeForDeezerLookup(candidate.matchTitle)}`
+      );
+    } else {
+      rank = popularity.byArtist.get(artistKey);
+    }
+
+    return { candidate, rank };
+  });
+
+  withRank.sort((a, b) => {
+    // Both confirmed popular: more popular first.
+    if (a.rank !== undefined && b.rank !== undefined) return b.rank - a.rank;
+    // Only one confirmed popular: it wins outright, regardless of MB score.
+    if (a.rank !== undefined) return -1;
+    if (b.rank !== undefined) return 1;
+    // Neither confirmed: fall back to MusicBrainz's own relevance score.
+    return b.candidate.score - a.candidate.score;
+  });
+
+  return withRank.map(({ candidate }) => candidate);
+}
+
 musicRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
   // Album/song matching (the release-group/recording fan-out below) is
@@ -171,6 +221,14 @@ musicRoutes.get('/search', async (req, res, next) => {
     let artists: MusicBrainzArtist[] = [];
     let releaseGroups: MusicBrainzReleaseGroupSearchResult[] = [];
     let recordings: MusicBrainzRecordingSearchResult[] = [];
+    // byTrack/byAlbum/byArtist all empty when not a full search, or when
+    // Deezer has nothing -- applyPopularityBoost then just falls back to
+    // MusicBrainz's own score ordering, same as before this existed.
+    let popularity: Awaited<ReturnType<DeezerAPI['buildPopularityIndex']>> = {
+      byTrack: new Map(),
+      byAlbum: new Map(),
+      byArtist: new Map(),
+    };
 
     if (full) {
       // 100 is MusicBrainz's own max per request. Worth asking for here
@@ -178,12 +236,17 @@ musicRoutes.get('/search', async (req, res, next) => {
       // full-gating comment above) and because MusicBrainz's search has no
       // popularity ranking -- a generic title ties many entries at the same
       // score, so a well-known match can easily sit outside the first 20
-      // for no reason related to actual relevance.
+      // for no reason related to actual relevance. Deezer's popularity
+      // index (fetched alongside, see applyPopularityBoost) is what
+      // actually rescues a well-known match from that tie, rather than
+      // just hoping it's in the wider pool.
       const FULL_SEARCH_LIMIT = 100;
-      [artists, releaseGroups, recordings] = await Promise.all([
+      const deezer = new DeezerAPI();
+      [artists, releaseGroups, recordings, popularity] = await Promise.all([
         musicbrainz.searchArtists(query),
         musicbrainz.searchReleaseGroups(query, FULL_SEARCH_LIMIT),
         musicbrainz.searchRecordings(query, FULL_SEARCH_LIMIT),
+        deezer.buildPopularityIndex(query),
       ]);
     } else {
       artists = await musicbrainz.searchArtists(query);
@@ -194,11 +257,8 @@ musicRoutes.get('/search', async (req, res, next) => {
     // sensible length -- after merging gives the three result sets a
     // chance to actually compete on relevance first, rather than just
     // taking the top 20 of each before anything is comparable.
-    const candidates = mergeMusicSearchResults(
-      artists,
-      releaseGroups,
-      recordings
-    ).slice(0, 20);
+    const merged = mergeMusicSearchResults(artists, releaseGroups, recordings);
+    const candidates = applyPopularityBoost(merged, popularity).slice(0, 20);
 
     const fanarttv = new FanartTvAPI();
     const images: { thumbUrl?: string; backgroundUrl?: string }[] =

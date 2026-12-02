@@ -88,7 +88,13 @@ async function applyAlbumOnlyMonitoring(
   await lidarr.api.monitorAlbums([album.id], true);
   await lidarr.api.searchAlbums([album.id]);
 
-  return album;
+  // `album` was fetched (via getAlbums, above) before the monitorAlbums call
+  // just above set it monitored -- returning it as-is would report its
+  // stale pre-call monitored value to callers (scheduleAlbumMonitoringReassert
+  // logs exactly this field to confirm the fix stuck), which would make a
+  // real failure and a successful re-assert look identical in the logs. We
+  // just set it true above, so reflect that here rather than re-fetching.
+  return { ...album, monitored: true };
 }
 
 function scheduleAlbumMonitoringReassert(

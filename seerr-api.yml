@@ -5726,6 +5726,16 @@ paths:
           schema:
             type: string
             example: 'Daft Punk'
+        - in: query
+          name: full
+          required: false
+          description: >-
+            When '1', also matches albums and songs (not just artist names)
+            via extra MusicBrainz lookups. Intended for a deliberate, one-off
+            search action rather than every keystroke.
+          schema:
+            type: string
+            example: '1'
       responses:
         '200':
           description: OK

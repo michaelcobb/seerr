@@ -651,8 +651,21 @@ musicRoutes.post(
       // album list has shown up, that job should actually be done, so
       // this fix-up is far less likely to get raced and overwritten.
       const lidarrArtist = await lidarr.api.getArtist(artistId);
+      logger.info('Album request: artist monitored state before fix-up', {
+        label: 'Music',
+        artistId,
+        monitored: lidarrArtist.monitored,
+      });
       if (!lidarrArtist.monitored) {
-        await lidarr.api.setArtistMonitored(lidarrArtist, true);
+        const updated = await lidarr.api.setArtistMonitored(
+          lidarrArtist,
+          true
+        );
+        logger.info('Album request: setArtistMonitored response', {
+          label: 'Music',
+          artistId,
+          monitored: updated.monitored,
+        });
       }
 
       if (isNewArtist) {
@@ -679,6 +692,26 @@ musicRoutes.post(
 
       await lidarr.api.monitorAlbums([album.id], true);
       await lidarr.api.searchAlbums([album.id]);
+
+      // Diagnostic re-check: confirms whether the state actually stuck by
+      // the time this request finishes, as opposed to Lidarr reporting
+      // success on each individual call while something -- a background
+      // job, or Lidarr itself not persisting these PUTs the way its API
+      // implies -- reverts it shortly after. Temporary, pending a second
+      // report that the artist/album still come back unmonitored despite
+      // every step here logging success.
+      const [finalArtist, finalAlbums] = await Promise.all([
+        lidarr.api.getArtist(artistId),
+        lidarr.api.getAlbums(artistId),
+      ]);
+      const finalAlbum = finalAlbums.find((a) => a.id === album.id);
+      logger.info('Album request: final state right before responding', {
+        label: 'Music',
+        artistId,
+        artistMonitored: finalArtist.monitored,
+        albumId: album.id,
+        albumMonitored: finalAlbum?.monitored,
+      });
 
       logger.info(
         `Requested album "${album.title}" by "${lookup.artistName}" via Lidarr`,

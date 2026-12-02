@@ -5762,6 +5762,37 @@ paths:
           description: OK
         '404':
           description: No MusicBrainz artist matches that name
+  /music/resolve-album:
+    get:
+      summary: Resolve an artist id + album title to a MusicBrainz release-group id
+      description: >-
+        Looks up the best-matching MusicBrainz release-group for a plain
+        album title (not a search query) credited to the given artist, and
+        returns its id. The album-level counterpart to /music/resolve: used
+        to resolve a music search's "pending" song matches' album -- a song
+        found via Deezer whose album wasn't already tied to a MusicBrainz
+        release-group id -- lazily, only when that specific result is
+        clicked or requested, and only after its artist id is itself known.
+      tags:
+        - music
+      parameters:
+        - in: query
+          name: artistMbid
+          required: true
+          schema:
+            type: string
+            example: '164f0d73-1234-4e2c-8743-d77bf2191051'
+        - in: query
+          name: title
+          required: true
+          schema:
+            type: string
+            example: 'Graduation'
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: No MusicBrainz release-group matches that artist's album
   /music/artist/{mbid}:
     get:
       summary: Get artist details
@@ -5779,8 +5810,13 @@ paths:
           description: OK
   /music/request:
     post:
-      summary: Request an artist
-      description: Looks the artist up in Lidarr by MusicBrainz ID and adds/monitors it there.
+      summary: Request an artist, or a single album
+      description: >-
+        Looks the artist up in Lidarr by MusicBrainz ID and adds/monitors
+        it there. When albumId (a MusicBrainz release-group id) is given,
+        only that one album is monitored/searched instead of the artist's
+        whole discography -- adding the artist first, unmonitored, if
+        Lidarr doesn't already have them.
       tags:
         - music
       requestBody:
@@ -5792,11 +5828,15 @@ paths:
               properties:
                 mbid:
                   type: string
+                albumId:
+                  type: string
               required:
                 - mbid
       responses:
         '201':
-          description: Artist added to Lidarr
+          description: Artist or album added to Lidarr
+        '404':
+          description: Lidarr's metadata provider has no match for this artist/album
         '412':
           description: No Lidarr server is configured
   /search:

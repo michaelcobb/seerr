@@ -102,6 +102,20 @@ interface MusicSearchCandidate {
   // look Fanart.tv up by) and as a fallback for a resolved one when
   // Fanart.tv has nothing for that artist.
   fallbackImageUrl?: string;
+  // The MusicBrainz release-group id for this candidate's album, when
+  // known -- lets /request add/monitor just that one album in Lidarr
+  // instead of the artist's whole discography. An album match already has
+  // this for free straight out of MusicBrainz's release-group search; a
+  // song match doesn't (Deezer's own album id isn't MusicBrainz's), so it
+  // ships as "pending" instead (see pendingResolveAlbum below) and the
+  // client resolves it lazily, the same way an unknown song's artist is
+  // resolved via GET /music/resolve -- only on that card's click/Request,
+  // via GET /music/resolve-album, and only after the artist itself is
+  // resolved (a release-group search needs a real artist id to match
+  // against).
+  albumId?: string;
+  pendingResolveAlbum?: boolean;
+  resolveAlbumTitle?: string;
 }
 
 // The credited artist an album match should link back to and be
@@ -202,6 +216,7 @@ musicRoutes.get('/search', async (req, res, next) => {
           score: releaseGroup.score ?? 0,
           matchType: 'album',
           matchTitle: releaseGroup.title,
+          albumId: releaseGroup.id,
         });
       }
 
@@ -243,6 +258,13 @@ musicRoutes.get('/search', async (req, res, next) => {
         const mbArtist = knownArtistsByName.get(key);
         const deezerImageUrl =
           track.artist.picture_medium ?? track.artist.picture_big;
+        // A song match never has a MusicBrainz release-group id straight
+        // from Deezer (its album.id is Deezer's own, unrelated id space) --
+        // always "pending", resolved lazily via GET /music/resolve-album,
+        // same deferred pattern as the artist id above. Unlike the artist
+        // resolve, this one needs a real MusicBrainz artist id to search
+        // release-groups against, so the client only calls it after the
+        // artist itself is resolved.
         if (mbArtist) {
           songCandidates.push({
             artistId: mbArtist.id,
@@ -253,6 +275,8 @@ musicRoutes.get('/search', async (req, res, next) => {
             popularity: track.rank,
             artist: mbArtist,
             fallbackImageUrl: deezerImageUrl,
+            pendingResolveAlbum: true,
+            resolveAlbumTitle: track.album.title,
           });
         } else {
           songCandidates.push({
@@ -265,6 +289,8 @@ musicRoutes.get('/search', async (req, res, next) => {
             pendingResolve: true,
             resolveName: track.artist.name,
             fallbackImageUrl: deezerImageUrl,
+            pendingResolveAlbum: true,
+            resolveAlbumTitle: track.album.title,
           });
         }
       }
@@ -314,6 +340,14 @@ musicRoutes.get('/search', async (req, res, next) => {
         // only if and when this particular card is clicked or requested.
         pendingResolve: !!candidate.pendingResolve,
         resolveName: candidate.resolveName,
+        // See the albumId field comment on MusicSearchCandidate -- an album
+        // match already carries its real MusicBrainz release-group id; a
+        // song match carries none yet and the client resolves one (GET
+        // /music/resolve-album) only if and when this card is clicked or
+        // requested, same as pendingResolve/resolveName above.
+        albumId: candidate.pendingResolveAlbum ? null : candidate.albumId,
+        pendingResolveAlbum: !!candidate.pendingResolveAlbum,
+        resolveAlbumTitle: candidate.resolveAlbumTitle,
       })),
     });
   } catch (e) {
@@ -360,6 +394,59 @@ musicRoutes.get('/resolve', async (req, res, next) => {
       message: e.message,
     });
     next({ status: 500, message: 'Failed to resolve artist' });
+  }
+});
+
+// Resolves a (resolved) artist + a plain album title to a MusicBrainz
+// release-group id -- the album-level counterpart to /resolve above, and
+// the other half of /search's "pending" song matches' albumId (see
+// MusicSearchCandidate.pendingResolveAlbum). Needs a real MusicBrainz
+// artist id to narrow the release-group search to -- the client always
+// resolves the artist first (see /resolve) when a song match's artist was
+// also still pending.
+musicRoutes.get('/resolve-album', async (req, res, next) => {
+  const artistMbid = (req.query.artistMbid as string | undefined) ?? '';
+  const title = (req.query.title as string | undefined) ?? '';
+  if (!artistMbid.trim() || !title.trim()) {
+    return next({
+      status: 400,
+      message: 'An artist MusicBrainz id and an album title are required.',
+    });
+  }
+
+  try {
+    const musicbrainz = new MusicBrainzAPI();
+    // A generic album title can tie many artists' releases at the same
+    // relevance score, same problem /search's song-matching exists to work
+    // around -- so this doesn't just take MusicBrainz's top hit, it takes
+    // the first result actually credited to the artist we already resolved.
+    const RELEASE_GROUP_RESOLVE_LIMIT = 100;
+    const releaseGroups = await musicbrainz.searchReleaseGroups(
+      title,
+      RELEASE_GROUP_RESOLVE_LIMIT
+    );
+    const match = releaseGroups.find((releaseGroup) =>
+      (releaseGroup['artist-credit'] ?? []).some(
+        (credit) => credit.artist.id === artistMbid
+      )
+    );
+
+    if (!match) {
+      return next({
+        status: 404,
+        message: "MusicBrainz has no release matching that artist's album.",
+      });
+    }
+
+    return res.status(200).json({ albumId: match.id, title: match.title });
+  } catch (e) {
+    logger.error('Failed to resolve an album title to a MusicBrainz id', {
+      label: 'Music',
+      artistMbid,
+      title,
+      message: e.message,
+    });
+    next({ status: 500, message: 'Failed to resolve album' });
   }
 });
 
@@ -447,7 +534,12 @@ musicRoutes.post(
       });
     }
 
-    const { mbid } = req.body as { mbid: string };
+    // albumId (a MusicBrainz release-group id), when present, requests just
+    // that one album instead of the artist's whole discography -- the
+    // album/song request granularity described on MusicSearchCandidate
+    // above. Omitted (the original behavior, unchanged below): request the
+    // whole artist.
+    const { mbid, albumId } = req.body as { mbid: string; albumId?: string };
 
     try {
       const lookup = await lidarr.api.lookupArtistByMbid(mbid);
@@ -459,33 +551,80 @@ musicRoutes.post(
         });
       }
 
-      if (lookup.id) {
-        // Already exists in Lidarr -- nothing to do, just report current state.
+      if (!albumId) {
+        if (lookup.id) {
+          // Already exists in Lidarr -- nothing to do, just report current state.
+          return res.status(200).json({ alreadyAdded: true });
+        }
+
+        const metadataProfiles = await lidarr.api.getMetadataProfiles();
+
+        const added = await lidarr.api.addArtist({
+          artist: lookup,
+          qualityProfileId: lidarr.settings.activeProfileId,
+          metadataProfileId: metadataProfiles[0]?.id ?? 1,
+          rootFolderPath: lidarr.settings.activeDirectory,
+          tags: lidarr.settings.tags,
+        });
+
+        logger.info(`Requested artist "${added.artistName}" via Lidarr`, {
+          label: 'Music',
+          userId: req.user?.id,
+        });
+
+        return res.status(201).json({ alreadyAdded: false });
+      }
+
+      // Album/song request: get the artist into Lidarr's own database
+      // without monitoring or grabbing anything yet if it isn't there
+      // already -- an artist newly added for a single song shouldn't have
+      // their entire discography searched for.
+      let artistId = lookup.id;
+      if (!artistId) {
+        const metadataProfiles = await lidarr.api.getMetadataProfiles();
+
+        const added = await lidarr.api.addArtist({
+          artist: lookup,
+          qualityProfileId: lidarr.settings.activeProfileId,
+          metadataProfileId: metadataProfiles[0]?.id ?? 1,
+          rootFolderPath: lidarr.settings.activeDirectory,
+          tags: lidarr.settings.tags,
+          monitor: 'none',
+          searchForMissingAlbums: false,
+        });
+        artistId = added.id;
+      }
+
+      const albums = await lidarr.api.getAlbums(artistId);
+      const album = albums.find((a) => a.foreignAlbumId === albumId);
+
+      if (!album) {
+        return next({
+          status: 404,
+          message: "Lidarr's metadata provider has no match for this album",
+        });
+      }
+
+      if (album.monitored) {
+        // Already monitored -- nothing to do, just report current state.
         return res.status(200).json({ alreadyAdded: true });
       }
 
-      const metadataProfiles = await lidarr.api.getMetadataProfiles();
+      await lidarr.api.monitorAlbums([album.id], true);
+      await lidarr.api.searchAlbums([album.id]);
 
-      const added = await lidarr.api.addArtist({
-        artist: lookup,
-        qualityProfileId: lidarr.settings.activeProfileId,
-        metadataProfileId: metadataProfiles[0]?.id ?? 1,
-        rootFolderPath: lidarr.settings.activeDirectory,
-        tags: lidarr.settings.tags,
-      });
-
-      logger.info(`Requested artist "${added.artistName}" via Lidarr`, {
-        label: 'Music',
-        userId: req.user?.id,
-      });
+      logger.info(
+        `Requested album "${album.title}" by "${lookup.artistName}" via Lidarr`,
+        { label: 'Music', userId: req.user?.id }
+      );
 
       return res.status(201).json({ alreadyAdded: false });
     } catch (e) {
-      logger.error('Failed to request artist via Lidarr', {
+      logger.error('Failed to request artist/album via Lidarr', {
         label: 'Music',
         message: e.message,
       });
-      next({ status: 500, message: 'Failed to add artist to Lidarr' });
+      next({ status: 500, message: 'Failed to add artist/album to Lidarr' });
     }
   }
 );

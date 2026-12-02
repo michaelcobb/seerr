@@ -38,6 +38,17 @@ export interface LidarrArtist extends LidarrArtistLookupResult {
   metadataProfileId: number;
 }
 
+export interface LidarrAlbum {
+  id: number;
+  // The MusicBrainz release-group id -- how an album match from music.ts
+  // (which only ever has MusicBrainz ids, never Lidarr's own) finds the
+  // right Lidarr-internal album to monitor/search.
+  foreignAlbumId: string;
+  title: string;
+  artistId: number;
+  monitored: boolean;
+}
+
 class LidarrAPI extends ServarrBase<Record<string, never>> {
   constructor({ url, apiKey }: { url: string; apiKey: string }) {
     super({ url, apiKey, cacheName: 'lidarr', apiName: 'Lidarr' });
@@ -106,6 +117,15 @@ class LidarrAPI extends ServarrBase<Record<string, never>> {
     metadataProfileId: number;
     rootFolderPath: string;
     tags?: number[];
+    // Defaults preserve the original whole-artist request behavior: monitor
+    // and immediately search for every album. An album- or song-level
+    // request (music.ts's /request route, when a specific albumId is given)
+    // instead adds the artist unmonitored and with no blanket search, then
+    // monitors/searches only the one matching album itself afterwards --
+    // otherwise adding a not-yet-known artist for a single-song request
+    // would grab their entire discography.
+    monitor?: 'all' | 'none';
+    searchForMissingAlbums?: boolean;
   }): Promise<LidarrArtist> => {
     try {
       const response = await this.axios.post<LidarrArtist>('/artist', {
@@ -116,14 +136,66 @@ class LidarrAPI extends ServarrBase<Record<string, never>> {
         tags: options.tags ?? [],
         monitored: true,
         addOptions: {
-          monitor: 'all',
-          searchForMissingAlbums: true,
+          monitor: options.monitor ?? 'all',
+          searchForMissingAlbums: options.searchForMissingAlbums ?? true,
         },
       });
 
       return response.data;
     } catch (e) {
       throw new Error(`[Lidarr] Failed to add artist: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /**
+   * All of an artist's albums as Lidarr knows them (populated from Lidarr's
+   * own metadata provider once the artist has been added, even if
+   * unmonitored) -- used to find the Lidarr-internal album id matching a
+   * MusicBrainz release-group id for an album- or song-level request.
+   */
+  public getAlbums = async (artistId: number): Promise<LidarrAlbum[]> => {
+    try {
+      const response = await this.axios.get<LidarrAlbum[]>('/album', {
+        params: { artistId },
+      });
+
+      return response.data;
+    } catch (e) {
+      throw new Error(`[Lidarr] Failed to retrieve albums: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /**
+   * Flips monitored on/off for specific albums, same bulk shape Lidarr's own
+   * UI uses -- the album-level analogue of this artist being added with
+   * monitored: true above.
+   */
+  public monitorAlbums = async (
+    albumIds: number[],
+    monitored = true
+  ): Promise<void> => {
+    try {
+      await this.axios.put('/album/monitor', { albumIds, monitored });
+    } catch (e) {
+      throw new Error(`[Lidarr] Failed to monitor albums: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /**
+   * Triggers Lidarr to immediately search for specific albums, the
+   * album-level analogue of addArtist's searchForMissingAlbums.
+   */
+  public searchAlbums = async (albumIds: number[]): Promise<void> => {
+    try {
+      await this.runCommand('AlbumSearch', { albumIds });
+    } catch (e) {
+      throw new Error(`[Lidarr] Failed to search albums: ${e.message}`, {
         cause: e,
       });
     }

@@ -15,6 +15,12 @@ import ExternalAPI from '@server/api/externalapi';
 export interface DeezerArtist {
   id: number;
   name: string;
+  // Direct, keyless HTTPS CDN photo URLs Deezer already returns on every
+  // track search -- a free, zero-extra-call image source for a song match,
+  // used as a fallback when Fanart.tv has nothing (or as the only art for
+  // a "pending" match that hasn't been resolved to a MusicBrainz id yet).
+  picture_medium?: string;
+  picture_big?: string;
 }
 
 export interface DeezerAlbum {

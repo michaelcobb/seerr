@@ -96,6 +96,12 @@ interface MusicSearchCandidate {
   // why this is deferred rather than done here).
   pendingResolve?: boolean;
   resolveName?: string;
+  // Deezer returns a direct, keyless HTTPS CDN photo URL for a track's
+  // artist on every search -- no extra call, no MusicBrainz id required.
+  // Used as the image for a "pending" song match (which has no mbid yet to
+  // look Fanart.tv up by) and as a fallback for a resolved one when
+  // Fanart.tv has nothing for that artist.
+  fallbackImageUrl?: string;
 }
 
 // The credited artist an album match should link back to and be
@@ -235,6 +241,8 @@ musicRoutes.get('/search', async (req, res, next) => {
       const songCandidates: MusicSearchCandidate[] = [];
       for (const [key, track] of bestTrackByArtist) {
         const mbArtist = knownArtistsByName.get(key);
+        const deezerImageUrl =
+          track.artist.picture_medium ?? track.artist.picture_big;
         if (mbArtist) {
           songCandidates.push({
             artistId: mbArtist.id,
@@ -244,6 +252,7 @@ musicRoutes.get('/search', async (req, res, next) => {
             matchTitle: track.title,
             popularity: track.rank,
             artist: mbArtist,
+            fallbackImageUrl: deezerImageUrl,
           });
         } else {
           songCandidates.push({
@@ -255,6 +264,7 @@ musicRoutes.get('/search', async (req, res, next) => {
             popularity: track.rank,
             pendingResolve: true,
             resolveName: track.artist.name,
+            fallbackImageUrl: deezerImageUrl,
           });
         }
       }
@@ -293,7 +303,7 @@ musicRoutes.get('/search', async (req, res, next) => {
         type: candidate.artist?.type,
         disambiguation: candidate.artist?.disambiguation,
         country: candidate.artist?.country,
-        imageUrl: images[i].thumbUrl,
+        imageUrl: images[i].thumbUrl ?? candidate.fallbackImageUrl,
         beginYear: candidate.artist?.['life-span']?.begin?.slice(0, 4),
         // Why this artist matched, for the UI to show as context (e.g.
         // "Album: Homecoming") when it wasn't their own name that matched.

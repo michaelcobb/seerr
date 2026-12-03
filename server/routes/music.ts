@@ -687,8 +687,39 @@ musicRoutes.post(
 
       if (!albumId) {
         if (lookup.id) {
-          // Already exists in Lidarr -- nothing to do, just report current state.
-          return res.status(200).json({ alreadyAdded: true });
+          // Already exists in Lidarr -- but possibly only because an
+          // earlier album/song-level request (the albumId branch below)
+          // added it with monitor: 'none' and just that one album
+          // monitored. A whole-artist "Request All Albums" request means
+          // monitor and search everything, so this can't just no-op
+          // whenever the artist row happens to exist -- it needs to check
+          // what's actually still unmonitored and fill in the rest.
+          const artistId = lookup.id;
+          const lidarrArtist = await lidarr.api.getArtist(artistId);
+          const albums = await lidarr.api.getAlbums(artistId);
+          const unmonitoredAlbumIds = albums
+            .filter((a) => !a.monitored)
+            .map((a) => a.id);
+
+          if (lidarrArtist.monitored && !unmonitoredAlbumIds.length) {
+            // Genuinely nothing left to do.
+            return res.status(200).json({ alreadyAdded: true });
+          }
+
+          if (!lidarrArtist.monitored) {
+            await lidarr.api.setArtistMonitored(lidarrArtist, true);
+          }
+          if (unmonitoredAlbumIds.length) {
+            await lidarr.api.monitorAlbums(unmonitoredAlbumIds, true);
+            await lidarr.api.searchAlbums(unmonitoredAlbumIds);
+          }
+
+          logger.info(
+            `Expanded artist "${lookup.artistName}" to monitor its remaining albums via Lidarr`,
+            { label: 'Music', userId: req.user?.id }
+          );
+
+          return res.status(201).json({ alreadyAdded: false });
         }
 
         const metadataProfiles = await lidarr.api.getMetadataProfiles();

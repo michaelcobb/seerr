@@ -536,19 +536,17 @@ musicRoutes.get('/resolve-album', async (req, res, next) => {
   }
 
   try {
-    // A generic album title can tie many artists' releases at the same
-    // relevance score, same problem /search's song-matching exists to work
-    // around -- so this doesn't just take MusicBrainz's top hit, it takes
-    // the first result actually credited to the artist we already resolved.
-    const RELEASE_GROUP_RESOLVE_LIMIT = 100;
-    const releaseGroups = await musicbrainz.searchReleaseGroups(
-      title,
-      RELEASE_GROUP_RESOLVE_LIMIT
-    );
-    const match = releaseGroups.find((releaseGroup) =>
-      (releaseGroup['artist-credit'] ?? []).some(
-        (credit) => credit.artist.id === artistMbid
-      )
+    // A generic album title can tie hundreds of unrelated releases across
+    // MusicBrainz's whole database at the same relevance score, so a plain
+    // text search filtered afterward can miss the artist's own release
+    // entirely no matter how big a page is requested (confirmed live for
+    // Five Finger Death Punch's "Legacy", absent from the first 100 plain-
+    // search results). Scoping the search itself to this artist via
+    // MusicBrainz's own arid field sidesteps the ranking problem instead of
+    // asking for a bigger and bigger page.
+    const match = await musicbrainz.findArtistReleaseGroupByTitle(
+      artistMbid,
+      title
     );
 
     if (!match) {

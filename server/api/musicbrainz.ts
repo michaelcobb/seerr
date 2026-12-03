@@ -7,6 +7,16 @@ import ExternalAPI from '@server/api/externalapi';
 const MUSICBRAINZ_USER_AGENT =
   'Seerr-Lidarr-Patch/1.0 ( https://github.com/michaelcobb/seerr )';
 
+// MusicBrainz's search server is Lucene underneath, so a value dropped into
+// a field query (release-group:"<value>") needs its own reserved characters
+// escaped or it can break the query's syntax entirely -- this is user-
+// controlled-ish data (an album title, forwarded from Deezer/Lidarr), never
+// something to trust as already query-safe. See
+// https://musicbrainz.org/doc/MusicBrainz_API/Search#Search_syntax
+function escapeLuceneQueryValue(value: string): string {
+  return value.replace(/([+\-&|!(){}[\]^"~*?:\\/])/g, '\\$1');
+}
+
 export interface MusicBrainzArtist {
   id: string; // MusicBrainz ID (mbid)
   name: string;
@@ -163,6 +173,37 @@ class MusicBrainzAPI extends ExternalAPI {
         { cause: e }
       );
     }
+  };
+
+  // Finds a specific artist's release-group by title, scoped server-side to
+  // that artist via MusicBrainz's own `arid` field rather than a plain text
+  // search filtered client-side afterward. That distinction matters: a
+  // generic title (a one-word album/song name) can tie hundreds of
+  // unrelated releases across MusicBrainz's whole database at the same
+  // relevance score, so the artist's own release can rank well past any
+  // reasonable page size in a plain search -- live-confirmed for Five
+  // Finger Death Punch's "Legacy" (absent from the first 100 plain-search
+  // results, found instantly at the top once scoped by arid). Scoping the
+  // query itself sidesteps the ranking problem entirely instead of asking
+  // for a bigger and bigger page.
+  public findArtistReleaseGroupByTitle = async (
+    artistMbid: string,
+    title: string
+  ): Promise<MusicBrainzReleaseGroupSearchResult | undefined> => {
+    if (!title.trim()) {
+      return undefined;
+    }
+
+    const query = `release-group:"${escapeLuceneQueryValue(title)}" AND arid:${artistMbid}`;
+    const results = await this.searchReleaseGroups(query, 10);
+    // Defensive, not load-bearing: the arid: filter should already restrict
+    // results to this artist, but a mismatched/extra credit on some result
+    // is cheap to guard against given how few results this returns.
+    return results.find((releaseGroup) =>
+      (releaseGroup['artist-credit'] ?? []).some(
+        (credit) => credit.artist.id === artistMbid
+      )
+    );
   };
 
   public searchRecordings = async (

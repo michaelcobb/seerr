@@ -580,17 +580,33 @@ musicRoutes.get<{ mbid: string }>('/artist/:mbid', async (req, res, next) => {
       : {};
 
     let alreadyAdded = false;
+    // Per-album monitored state (foreignAlbumId -> monitored), so the
+    // discography list/dropdown can show which albums are already
+    // requested, not just whether the artist as a whole has been added --
+    // an artist can exist in Lidarr with only one album monitored (an
+    // album/song-level request, see /request above), so "alreadyAdded" on
+    // the artist alone isn't enough to disable every album's own entry.
+    const monitoredAlbumIds = new Set<string>();
     const lidarr = getDefaultLidarr();
     if (lidarr) {
       try {
         const existing = await lidarr.api.getArtists();
-        alreadyAdded = existing.some(
+        const existingArtist = existing.find(
           (a) => a.foreignArtistId === req.params.mbid
         );
+        alreadyAdded = !!existingArtist;
+
+        if (existingArtist) {
+          const albums = await lidarr.api.getAlbums(existingArtist.id);
+          albums
+            .filter((a) => a.monitored)
+            .forEach((a) => monitoredAlbumIds.add(a.foreignAlbumId));
+        }
       } catch (e) {
         // Don't fail the whole artist page just because the live Lidarr
         // status check failed -- the page still works, it just can't show
-        // whether this artist has already been added.
+        // whether this artist (or any of its albums) has already been
+        // added.
         logger.warn('Failed to check Lidarr for an existing artist', {
           label: 'Music',
           errorMessage: e.message,
@@ -627,6 +643,7 @@ musicRoutes.get<{ mbid: string }>('/artist/:mbid', async (req, res, next) => {
           id: rg.id,
           title: rg.title,
           firstReleaseDate: rg['first-release-date'],
+          alreadyAdded: monitoredAlbumIds.has(rg.id),
         })),
       canRequest: !!lidarr,
       alreadyAdded,

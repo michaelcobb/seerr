@@ -10,7 +10,7 @@ name: Build & push music-discovery image
 
 on:
   push:
-    branches: [ "feature/lidarr-settings-card" ]
+    branches: [ "feature/lidarr-settings-card", "develop" ]
   workflow_dispatch:
 
 permissions:

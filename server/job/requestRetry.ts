@@ -202,8 +202,13 @@ class RequestRetry implements RunnableScanner<StatusBase> {
 
     // Bump updatedAt so this request's own grace period restarts, rather
     // than retrying it again on every run until it finally completes.
+    // Deliberately NOT repository.save(request) here: TypeORM diffs the
+    // entity against the DB first and, since nothing about the request's
+    // actual data changed, decides there's nothing to update and silently
+    // skips the query -- including the @UpdateDateColumn auto-bump. update()
+    // issues the SQL unconditionally.
     const requestRepository = getRepository(MediaRequest);
-    await requestRepository.save(request);
+    await requestRepository.update(request.id, { updatedAt: new Date() });
   }
 }
 

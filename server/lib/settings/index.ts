@@ -384,7 +384,8 @@ export type JobId =
   | 'jellyfin-full-scan'
   | 'image-cache-cleanup'
   | 'availability-sync'
-  | 'process-blocklisted-tags';
+  | 'process-blocklisted-tags'
+  | 'request-retry';
 
 export interface AllSettings {
   clientId: string;
@@ -628,6 +629,9 @@ class Settings {
         },
         'process-blocklisted-tags': {
           schedule: '0 30 1 */7 * *',
+        },
+        'request-retry': {
+          schedule: '0 15 * * * *',
         },
       },
       network: {

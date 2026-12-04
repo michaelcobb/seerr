@@ -1,5 +1,6 @@
 import { MediaServerType } from '@server/constants/server';
 import blocklistedTagsProcessor from '@server/job/blocklistedTagsProcessor';
+import requestRetry from '@server/job/requestRetry';
 import availabilitySync from '@server/lib/availabilitySync';
 import downloadTracker from '@server/lib/downloadtracker';
 import ImageProxy from '@server/lib/imageproxy';
@@ -262,6 +263,26 @@ export const startJobs = (): void => {
     }),
     running: () => blocklistedTagsProcessor.status().running,
     cancelFn: () => blocklistedTagsProcessor.cancel(),
+  });
+
+  // Checks approved movie/TV requests stuck in "Processing" against Radarr/
+  // Sonarr's actual download queue, and re-triggers a search if nothing is
+  // really happening -- dynamically against however many Radarr/Sonarr
+  // instances are configured in Settings -> Services, no hardcoding.
+  scheduledJobs.push({
+    id: 'request-retry',
+    name: 'Request Retry',
+    type: 'process',
+    interval: 'hours',
+    cronSchedule: jobs['request-retry'].schedule,
+    job: schedule.scheduleJob(jobs['request-retry'].schedule, () => {
+      logger.info('Starting scheduled job: Request Retry', {
+        label: 'Jobs',
+      });
+      requestRetry.run();
+    }),
+    running: () => requestRetry.status().running,
+    cancelFn: () => requestRetry.cancel(),
   });
 
   logger.info('Scheduled jobs loaded', { label: 'Jobs' });

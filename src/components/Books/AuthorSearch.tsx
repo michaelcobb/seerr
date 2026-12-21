@@ -2,6 +2,7 @@ import Header from '@app/components/Common/Header';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import defineMessages from '@app/utils/defineMessages';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import { MagnifyingGlassIcon } from '@heroicons/react/24/solid';
 import axios from 'axios';
 import Link from 'next/link';
@@ -44,11 +45,21 @@ const AuthorSearch = () => {
     setIsLoading(true);
 
     const timeout = setTimeout(() => {
+      // Deliberately NOT using axios's `params` option here: its default
+      // serializer encodes a space as "+" (the application/x-www-form-
+      // urlencoded convention), but express-openapi-validator treats a
+      // literal "+" in the raw query string as an un-encoded reserved
+      // character and rejects the whole request with a 400 ("must be url
+      // encoded") -- confirmed live, this broke every multi-word author
+      // search ("Brandon Sanderson" 400'd, "Brandon" alone was fine since
+      // it has no space to mangle). encodeURIExtraParams (used by
+      // useDiscover for the same reason) encodes a space as %20 instead,
+      // which the validator accepts.
       axios
-        .get<{ results: BookSearchResult[] }>('/api/v1/books/search', {
-          params: { query },
-          signal: controller.signal,
-        })
+        .get<{ results: BookSearchResult[] }>(
+          `/api/v1/books/search?query=${encodeURIExtraParams(query)}`,
+          { signal: controller.signal }
+        )
         .then((response) => setResults(response.data.results))
         .catch(() => undefined)
         .finally(() => setIsLoading(false));

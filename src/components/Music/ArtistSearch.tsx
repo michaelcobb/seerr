@@ -2,6 +2,7 @@ import Header from '@app/components/Common/Header';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import defineMessages from '@app/utils/defineMessages';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import { MagnifyingGlassIcon } from '@heroicons/react/24/solid';
 import axios from 'axios';
 import Link from 'next/link';
@@ -42,11 +43,15 @@ const ArtistSearch = () => {
     setIsLoading(true);
 
     const timeout = setTimeout(() => {
+      // See the identical comment in Books/AuthorSearch.tsx (this component
+      // was cloned from) -- axios's `params` option encodes a space as "+",
+      // which express-openapi-validator rejects as an un-encoded reserved
+      // character. encodeURIExtraParams avoids that.
       axios
-        .get<{ results: MusicSearchResult[] }>('/api/v1/music/search', {
-          params: { query },
-          signal: controller.signal,
-        })
+        .get<{ results: MusicSearchResult[] }>(
+          `/api/v1/music/search?query=${encodeURIExtraParams(query)}`,
+          { signal: controller.signal }
+        )
         .then((response) => setResults(response.data.results))
         .catch(() => undefined)
         .finally(() => setIsLoading(false));

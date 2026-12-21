@@ -18,15 +18,19 @@ import { useIntl } from 'react-intl';
 const messages = defineMessages('components.Books.AuthorDetails', {
   requestall: 'Request All Books',
   requestbook: 'Request',
+  requestseries: 'Request Series',
   requested: 'Requested',
   requesting: 'Requesting…',
   requestSuccess: '"{title}" requested successfully!',
+  requestSeriesSuccess:
+    'The "{series}" series was requested successfully!',
   requestAllSuccess: 'All books by {author} requested successfully!',
   requestError: 'Something went wrong requesting "{title}".',
   requestAllError: 'Something went wrong requesting books by {author}.',
   noReadarr: 'No Readarr server is configured, so books cannot be requested.',
   works: 'Books',
   noWorks: 'No books found for this author.',
+  partOfSeries: 'Part of: {series}',
 });
 
 interface AuthorWork {
@@ -35,6 +39,12 @@ interface AuthorWork {
   firstPublishDate?: string;
   coverUrl?: string;
   alreadyAdded: boolean;
+  // Only known once the book is already in Readarr's own DB -- see
+  // server/routes/books.ts. When present, requesting this book requests the
+  // whole series instead (and /request resolves that independently anyway,
+  // even for a book not yet in Readarr), so the UI labels and groups
+  // accordingly.
+  seriesTitle?: string;
 }
 
 interface AuthorDetailsResponse {
@@ -117,12 +127,22 @@ const AuthorDetails = () => {
       });
       setAuthor({
         ...author,
+        // The backend expands this into the whole series when the book
+        // belongs to one, so mark every work sharing that series name as
+        // requested too, not just the one that was clicked.
         works: author.works.map((w) =>
-          w.id === work.id ? { ...w, alreadyAdded: true } : w
+          w.id === work.id ||
+          (work.seriesTitle && w.seriesTitle === work.seriesTitle)
+            ? { ...w, alreadyAdded: true }
+            : w
         ),
       });
       addToast(
-        intl.formatMessage(messages.requestSuccess, { title: work.title }),
+        work.seriesTitle
+          ? intl.formatMessage(messages.requestSeriesSuccess, {
+              series: work.seriesTitle,
+            })
+          : intl.formatMessage(messages.requestSuccess, { title: work.title }),
         { appearance: 'success' }
       );
     } catch {
@@ -212,10 +232,18 @@ const AuthorDetails = () => {
               <span className="truncate font-medium text-white">
                 {work.title}
               </span>
-              {work.firstPublishDate && (
-                <span className="text-sm text-gray-400">
-                  {work.firstPublishDate.slice(0, 4)}
+              {work.seriesTitle ? (
+                <span className="truncate text-sm text-gray-400">
+                  {intl.formatMessage(messages.partOfSeries, {
+                    series: work.seriesTitle,
+                  })}
                 </span>
+              ) : (
+                work.firstPublishDate && (
+                  <span className="text-sm text-gray-400">
+                    {work.firstPublishDate.slice(0, 4)}
+                  </span>
+                )
               )}
             </div>
             {author.canRequest && (
@@ -231,7 +259,9 @@ const AuthorDetails = () => {
                   ? intl.formatMessage(messages.requested)
                   : requestingWorkId === work.id
                     ? intl.formatMessage(messages.requesting)
-                    : intl.formatMessage(messages.requestbook)}
+                    : work.seriesTitle
+                      ? intl.formatMessage(messages.requestseries)
+                      : intl.formatMessage(messages.requestbook)}
               </Button>
             )}
           </li>

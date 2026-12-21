@@ -83,6 +83,18 @@ function findMatchingBook(
   );
 }
 
+// All of an author's book ids that share the given series name, per
+// Readarr's own (Goodreads-sourced) seriesTitle field -- used to expand a
+// single-book request into "the whole series". Matched loosely for the same
+// reason findMatchingBook is: Goodreads' series naming can vary in
+// punctuation/case across entries in the same series.
+function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
+  const target = normalizeTitle(seriesTitle);
+  return books
+    .filter((b) => b.seriesTitle && normalizeTitle(b.seriesTitle) === target)
+    .map((b) => b.id);
+}
+
 booksRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
 
@@ -171,6 +183,14 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
             ? openLibraryCoverUrl(work.covers[0])
             : undefined,
           alreadyAdded: !!match?.monitored,
+          // Only known once this book is already in Readarr's own DB (i.e.
+          // the author has been added before) -- undefined otherwise, since
+          // Open Library doesn't expose series groupings itself. The
+          // frontend uses this to label the button "Request Series" and to
+          // mark siblings as requested together; /request below resolves
+          // this independently at request time regardless, so a book not
+          // yet in Readarr still expands to its series correctly once it is.
+          seriesTitle: match?.seriesTitle,
         };
       }),
       canRequest: !!readarr,
@@ -308,28 +328,61 @@ booksRoutes.post(
         });
       }
 
-      if (!isNewAuthor && existingBook.monitored) {
-        return res.status(200).json({ alreadyAdded: true });
-      }
+      // A reader requesting one volume of a series almost always wants the
+      // rest of it too -- so when Readarr's own metadata says this book
+      // belongs to a series, request every book in that series instead of
+      // just the one that was clicked. Standalone books (no seriesTitle)
+      // keep the original single-book behavior. Guard against a seriesTitle
+      // that only matched this one record (a data quirk, or a genuine
+      // series of one) by falling back to the single book either way.
+      const matchedSeriesIds = existingBook.seriesTitle
+        ? seriesBookIds(books, existingBook.seriesTitle)
+        : [];
+      const targetBookIds = matchedSeriesIds.length
+        ? matchedSeriesIds
+        : [existingBook.id];
 
       if (isNewAuthor) {
         const readarrAuthor = await readarr.api.getAuthor(authorId);
         if (!readarrAuthor.monitored) {
           await readarr.api.setAuthorMonitored(readarrAuthor, true);
         }
+        const targetIdSet = new Set(targetBookIds);
         const otherBookIds = books
-          .filter((b) => b.id !== existingBook.id)
+          .filter((b) => !targetIdSet.has(b.id))
           .map((b) => b.id);
         if (otherBookIds.length) {
           await readarr.api.monitorBooks(otherBookIds, false);
         }
+
+        await readarr.api.monitorBooks(targetBookIds, true);
+        await readarr.api.searchBooks(targetBookIds);
+      } else {
+        // Existing author: only monitor/search whichever of the target
+        // books aren't already monitored (a previous request may have
+        // already grabbed part of this series).
+        const alreadyMonitoredIds = new Set(
+          books.filter((b) => b.monitored).map((b) => b.id)
+        );
+        const idsToMonitor = targetBookIds.filter(
+          (id) => !alreadyMonitoredIds.has(id)
+        );
+
+        if (!idsToMonitor.length) {
+          return res.status(200).json({ alreadyAdded: true });
+        }
+
+        await readarr.api.monitorBooks(idsToMonitor, true);
+        await readarr.api.searchBooks(idsToMonitor);
       }
 
-      await readarr.api.monitorBooks([existingBook.id], true);
-      await readarr.api.searchBooks([existingBook.id]);
-
+      const seriesNote = matchedSeriesIds.length
+        ? ` (entire "${existingBook.seriesTitle}" series, ${targetBookIds.length} book${
+            targetBookIds.length === 1 ? '' : 's'
+          })`
+        : '';
       logger.info(
-        `Requested book "${existingBook.title}" by "${lookup.authorName}" via Readarr`,
+        `Requested book "${existingBook.title}" by "${lookup.authorName}" via Readarr${seriesNote}`,
         { label: 'Books', userId: req.user?.id }
       );
 

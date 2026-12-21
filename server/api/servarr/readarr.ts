@@ -56,6 +56,12 @@ export interface ReadarrBook {
   title: string;
   authorId: number;
   monitored: boolean;
+  // Goodreads-sourced series name (e.g. "Mistborn", "The Stormlight
+  // Archive"), present only when this book is part of one. books.ts uses
+  // this to expand a single-book request into "the whole series", since a
+  // reader asking for one volume of a series almost always wants the rest
+  // of it too. Absent entirely for standalone books.
+  seriesTitle?: string;
 }
 
 class ReadarrAPI extends ServarrBase<Record<string, never>> {

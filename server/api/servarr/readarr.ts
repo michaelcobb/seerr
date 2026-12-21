@@ -62,46 +62,6 @@ export interface ReadarrBook {
   // reader asking for one volume of a series almost always wants the rest
   // of it too. Absent entirely for standalone books.
   seriesTitle?: string;
-  // Only present once Readarr has actually looked -- lets a caller tell
-  // "monitored, still waiting on a grab" apart from "monitored and already
-  // on disk" without a second request. bookFileCount is the one that
-  // matters; the rest ride along for free in the same payload.
-  statistics?: {
-    bookFileCount: number;
-    bookCount: number;
-    totalBookCount: number;
-    sizeOnDisk: number;
-    percentOfBooks: number;
-  };
-}
-
-export interface ReadarrQualityProfileItem {
-  allowed: boolean;
-  // A leaf item names its own format directly; Readarr also supports
-  // grouping several formats under one named, nested item (rare in
-  // practice for the Spoken/ebook split this feature cares about, but
-  // handled below rather than assumed away).
-  quality?: { id: number; name: string };
-  name?: string;
-  items?: ReadarrQualityProfileItem[];
-}
-
-export interface ReadarrQualityProfile {
-  id: number;
-  name: string;
-  items: ReadarrQualityProfileItem[];
-}
-
-export interface ReadarrRelease {
-  guid: string;
-  indexerId: number;
-  title: string;
-  quality: { quality: { id: number; name: string } };
-  rejected: boolean;
-  // Why Readarr's own decision engine turned this down, in its own words
-  // (e.g. "Unable to parse books from release name", "Unknown Author",
-  // "Not an upgrade for existing book file") -- empty when accepted.
-  rejections: string[];
 }
 
 class ReadarrAPI extends ServarrBase<Record<string, never>> {
@@ -282,74 +242,6 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
       throw new Error(`[Readarr] Failed to search books: ${e.message}`, {
         cause: e,
       });
-    }
-  };
-
-  public getQualityProfile = async (
-    id: number
-  ): Promise<ReadarrQualityProfile> => {
-    try {
-      const response = await this.axios.get<ReadarrQualityProfile>(
-        `/qualityprofile/${id}`
-      );
-
-      return response.data;
-    } catch (e) {
-      throw new Error(
-        `[Readarr] Failed to retrieve quality profile ${id}: ${e.message}`,
-        { cause: e }
-      );
-    }
-  };
-
-  /**
-   * Every release Readarr's configured indexers currently have for a book --
-   * the same live interactive-search results its own "Interactive Search"
-   * button shows, rejected ones (and WHY they were rejected) included. Each
-   * call triggers a fresh indexer search, same cost as the UI action, so
-   * callers should use this sparingly (missing/monitored books only, not on
-   * every book in the library).
-   */
-  public getReleases = async (bookId: number): Promise<ReadarrRelease[]> => {
-    try {
-      const response = await this.axios.get<ReadarrRelease[]>('/release', {
-        params: { bookId },
-      });
-
-      return response.data;
-    } catch (e) {
-      throw new Error(
-        `[Readarr] Failed to retrieve releases for book ${bookId}: ${e.message}`,
-        { cause: e }
-      );
-    }
-  };
-
-  /**
-   * Forces Readarr to grab a specific release regardless of why its own
-   * decision engine rejected it -- the exact same call its UI's manual
-   * "download" button on a rejected release makes (POST /release with the
-   * release's own guid+indexerId, looked up from the 30-minute cache the
-   * preceding getReleases call populated). Readarr does NOT re-check quality
-   * or rejection rules on this call, so a caller MUST have already decided
-   * independently that this release is both the right book and an allowed
-   * format before calling this.
-   */
-  public grabRelease = async (
-    release: { guid: string; indexerId: number },
-    bookId: number
-  ): Promise<void> => {
-    try {
-      await this.axios.post('/release', {
-        guid: release.guid,
-        indexerId: release.indexerId,
-        bookId,
-      });
-    } catch (e) {
-      throw new Error(
-        `[Readarr] Failed to grab release "${release.guid}": ${e.message}`,
-        { cause: e }
-      );
     }
   };
 }

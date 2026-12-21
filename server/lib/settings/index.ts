@@ -390,8 +390,7 @@ export type JobId =
   | 'image-cache-cleanup'
   | 'availability-sync'
   | 'process-blocklisted-tags'
-  | 'request-retry'
-  | 'readarr-force-grab';
+  | 'request-retry';
 
 export interface AllSettings {
   clientId: string;
@@ -640,9 +639,6 @@ class Settings {
         },
         'request-retry': {
           schedule: '0 15 * * * *',
-        },
-        'readarr-force-grab': {
-          schedule: '0 45 * * * *',
         },
       },
       network: {

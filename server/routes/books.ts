@@ -118,6 +118,119 @@ function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
     .map((b) => b.id);
 }
 
+// Readarr's own post-add pipeline for a brand-new author (refresh metadata,
+// populate the full book list, fetch cover art) finishes well after POST
+// /author itself returns and well after the book list first appears (what
+// the retry loop below waits for) -- live-observed testing this feature
+// against a large, prolific author's catalog (238 Open Library works):
+// monitoring just the requested series right after the book list first
+// showed up got silently overridden later once Readarr's own slower
+// pipeline finished discovering the rest of the author's catalog, which
+// left a pile of unrelated series monitored -- apparently Readarr's own
+// default for books it discovers after the initial add call, regardless of
+// the monitor: 'none' addOption used at add time. This is the exact race
+// music.ts documents and works around for Lidarr; mirrored here with a
+// fire-and-forget re-assert a couple more times on a delay, rather than
+// blocking the response the person is waiting on.
+async function applySeriesOnlyMonitoring(
+  readarr: { api: ReadarrAPI },
+  authorId: number,
+  targetTitle: string,
+  { unmonitorOthers }: { unmonitorOthers: boolean }
+): Promise<
+  { book: ReadarrBook; seriesSize: number; newlyMonitoredCount: number } | undefined
+> {
+  const readarrAuthor = await readarr.api.getAuthor(authorId);
+  if (!readarrAuthor.monitored) {
+    await readarr.api.setAuthorMonitored(readarrAuthor, true);
+  }
+
+  const books = await readarr.api.getBooks(authorId);
+  const existingBook = findMatchingBook(books, targetTitle);
+  if (!existingBook) {
+    return undefined;
+  }
+
+  const matchedSeriesIds = existingBook.seriesTitle
+    ? seriesBookIds(books, existingBook.seriesTitle)
+    : [];
+  const targetBookIds = matchedSeriesIds.length
+    ? matchedSeriesIds
+    : [existingBook.id];
+
+  if (unmonitorOthers) {
+    const targetIdSet = new Set(targetBookIds);
+    const otherBookIds = books
+      .filter((b) => !targetIdSet.has(b.id))
+      .map((b) => b.id);
+    if (otherBookIds.length) {
+      await readarr.api.monitorBooks(otherBookIds, false);
+    }
+  }
+
+  // Only (re-)monitor and search whichever target books aren't already
+  // monitored -- for an existing author this avoids re-triggering a Readarr
+  // search for series-mates an earlier request already grabbed. For a new
+  // author, or a delayed re-assert (unmonitorOthers always true there),
+  // every target book is still unmonitored at this point anyway, so this
+  // ends up being all of them.
+  const alreadyMonitoredIds = new Set(
+    books.filter((b) => b.monitored).map((b) => b.id)
+  );
+  const idsToMonitor = targetBookIds.filter(
+    (id) => !alreadyMonitoredIds.has(id)
+  );
+
+  if (idsToMonitor.length) {
+    await readarr.api.monitorBooks(idsToMonitor, true);
+    await readarr.api.searchBooks(idsToMonitor);
+  }
+
+  // existingBook was fetched before the monitorBooks call above set it
+  // monitored -- returning it as-is would report its stale pre-call
+  // monitored value to callers (scheduleSeriesMonitoringReassert logs
+  // exactly this to confirm the fix stuck), which would make a real
+  // failure and a successful re-assert look identical in the logs.
+  return {
+    book: { ...existingBook, monitored: true },
+    seriesSize: targetBookIds.length,
+    newlyMonitoredCount: idsToMonitor.length,
+  };
+}
+
+function scheduleSeriesMonitoringReassert(
+  readarr: { api: ReadarrAPI },
+  authorId: number,
+  targetTitle: string,
+  delayMs: number
+) {
+  setTimeout(() => {
+    applySeriesOnlyMonitoring(readarr, authorId, targetTitle, {
+      unmonitorOthers: true,
+    })
+      .then((result) => {
+        logger.info('Book request: delayed re-assert of monitoring', {
+          label: 'Books',
+          authorId,
+          targetTitle,
+          delayMs,
+          found: !!result,
+          monitored: result?.book.monitored,
+          seriesSize: result?.seriesSize,
+        });
+      })
+      .catch((e) => {
+        logger.warn('Book request: delayed re-assert failed', {
+          label: 'Books',
+          authorId,
+          targetTitle,
+          delayMs,
+          errorMessage: e.message,
+        });
+      });
+  }, delayMs).unref();
+}
+
 booksRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
 
@@ -347,9 +460,7 @@ booksRoutes.post(
         if (books.length) break;
       }
 
-      const existingBook = findMatchingBook(books, title);
-
-      if (!existingBook) {
+      if (!findMatchingBook(books, title)) {
         return next({
           status: 404,
           message: "Readarr's metadata provider has no match for this book",
@@ -359,58 +470,45 @@ booksRoutes.post(
       // A reader requesting one volume of a series almost always wants the
       // rest of it too -- so when Readarr's own metadata says this book
       // belongs to a series, request every book in that series instead of
-      // just the one that was clicked. Standalone books (no seriesTitle)
-      // keep the original single-book behavior. Guard against a seriesTitle
-      // that only matched this one record (a data quirk, or a genuine
-      // series of one) by falling back to the single book either way.
-      const matchedSeriesIds = existingBook.seriesTitle
-        ? seriesBookIds(books, existingBook.seriesTitle)
-        : [];
-      const targetBookIds = matchedSeriesIds.length
-        ? matchedSeriesIds
-        : [existingBook.id];
+      // just the one that was clicked (see applySeriesOnlyMonitoring and
+      // seriesBookIds above). Only a brand-new author gets its other,
+      // unrelated books explicitly unmonitored -- an existing author may
+      // have other books a previous request already grabbed on purpose.
+      const result = await applySeriesOnlyMonitoring(readarr, authorId, title, {
+        unmonitorOthers: isNewAuthor,
+      });
 
-      if (isNewAuthor) {
-        const readarrAuthor = await readarr.api.getAuthor(authorId);
-        if (!readarrAuthor.monitored) {
-          await readarr.api.setAuthorMonitored(readarrAuthor, true);
-        }
-        const targetIdSet = new Set(targetBookIds);
-        const otherBookIds = books
-          .filter((b) => !targetIdSet.has(b.id))
-          .map((b) => b.id);
-        if (otherBookIds.length) {
-          await readarr.api.monitorBooks(otherBookIds, false);
-        }
-
-        await readarr.api.monitorBooks(targetBookIds, true);
-        await readarr.api.searchBooks(targetBookIds);
-      } else {
-        // Existing author: only monitor/search whichever of the target
-        // books aren't already monitored (a previous request may have
-        // already grabbed part of this series).
-        const alreadyMonitoredIds = new Set(
-          books.filter((b) => b.monitored).map((b) => b.id)
-        );
-        const idsToMonitor = targetBookIds.filter(
-          (id) => !alreadyMonitoredIds.has(id)
-        );
-
-        if (!idsToMonitor.length) {
-          return res.status(200).json({ alreadyAdded: true });
-        }
-
-        await readarr.api.monitorBooks(idsToMonitor, true);
-        await readarr.api.searchBooks(idsToMonitor);
+      if (!result) {
+        return next({
+          status: 404,
+          message: "Readarr's metadata provider has no match for this book",
+        });
       }
 
-      const seriesNote = matchedSeriesIds.length
-        ? ` (entire "${primarySeriesName(existingBook.seriesTitle ?? '')}" series, ${targetBookIds.length} book${
-            targetBookIds.length === 1 ? '' : 's'
-          })`
-        : '';
+      if (!isNewAuthor && !result.newlyMonitoredCount) {
+        // Every target book (the clicked one, and the rest of its series)
+        // was already monitored -- nothing new to do.
+        return res.status(200).json({ alreadyAdded: true });
+      }
+
+      if (isNewAuthor) {
+        // The first, synchronous pass above can still lose a race against
+        // Readarr's own slower post-add pipeline -- see
+        // applySeriesOnlyMonitoring's comment. Re-apply it a couple more
+        // times on a delay, well after the response the person is waiting
+        // on.
+        scheduleSeriesMonitoringReassert(readarr, authorId, title, 20_000);
+        scheduleSeriesMonitoringReassert(readarr, authorId, title, 60_000);
+      }
+
+      const seriesNote =
+        result.seriesSize > 1
+          ? ` (entire "${primarySeriesName(
+              result.book.seriesTitle ?? ''
+            )}" series, ${result.seriesSize} books)`
+          : '';
       logger.info(
-        `Requested book "${existingBook.title}" by "${lookup.authorName}" via Readarr${seriesNote}`,
+        `Requested book "${result.book.title}" by "${lookup.authorName}" via Readarr${seriesNote}`,
         { label: 'Books', userId: req.user?.id }
       );
 

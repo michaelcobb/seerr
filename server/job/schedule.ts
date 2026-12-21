@@ -1,5 +1,6 @@
 import { MediaServerType } from '@server/constants/server';
 import blocklistedTagsProcessor from '@server/job/blocklistedTagsProcessor';
+import readarrForceGrab from '@server/job/readarrForceGrab';
 import requestRetry from '@server/job/requestRetry';
 import availabilitySync from '@server/lib/availabilitySync';
 import downloadTracker from '@server/lib/downloadtracker';
@@ -283,6 +284,30 @@ export const startJobs = (): void => {
     }),
     running: () => requestRetry.status().running,
     cancelFn: () => requestRetry.cancel(),
+  });
+
+  // Books/audiobooks' equivalent of Request Retry, but narrower in scope and
+  // purpose: not "nothing's happening, search again" (Readarr's own daily
+  // Refresh Author + autopilot reassert already keep monitoring/searching
+  // going), but "Readarr's indexers DO have a release, Readarr's own parser
+  // just couldn't confidently tie it to a specific book" -- see
+  // readarrForceGrab.ts for the full reasoning and the safety gates (Seerr-
+  // requested books only, parse rejections only, author's quality profile
+  // still strictly enforced).
+  scheduledJobs.push({
+    id: 'readarr-force-grab',
+    name: 'Readarr Force Grab',
+    type: 'process',
+    interval: 'hours',
+    cronSchedule: jobs['readarr-force-grab'].schedule,
+    job: schedule.scheduleJob(jobs['readarr-force-grab'].schedule, () => {
+      logger.info('Starting scheduled job: Readarr Force Grab', {
+        label: 'Jobs',
+      });
+      readarrForceGrab.run();
+    }),
+    running: () => readarrForceGrab.status().running,
+    cancelFn: () => readarrForceGrab.cancel(),
   });
 
   logger.info('Scheduled jobs loaded', { label: 'Jobs' });

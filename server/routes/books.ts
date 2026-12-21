@@ -36,7 +36,7 @@ const booksRoutes = Router();
 
 const openlibrary = new OpenLibraryAPI();
 
-function getDefaultReadarr() {
+export function getDefaultReadarr() {
   const settings = getSettings();
   const readarrSettings =
     settings.readarr.find((r) => r.isDefault && !r.is4k) ??
@@ -61,7 +61,7 @@ function getDefaultReadarr() {
 // unequal even though they're clearly the same book. Readarr's book titles
 // (from Goodreads) and Open Library's work titles are independently
 // curated, so an exact string match is too strict.
-function normalizeTitle(title: string): string {
+export function normalizeTitle(title: string): string {
   return title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
@@ -156,8 +156,22 @@ function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
 // the guide) -- there's no "stop tracking this one" mechanism yet.
 const READARR_MONITORING_STATE_FILENAME = 'readarr-monitoring.json';
 
-function readarrMonitoringStatePath(): string {
+export function readarrMonitoringStatePath(): string {
   return path.join(appDataPath(), READARR_MONITORING_STATE_FILENAME);
+}
+
+// The read side of the same file persistDesiredMonitoring writes --
+// { "<authorId>": [bookId, ...] } for every author/book Seerr has ever
+// requested via Readarr. readarrForceGrab (the force-grab job) uses this as
+// its scope: only books THIS app asked for are eligible for the "match
+// confidently enough to override Readarr's own rejection" treatment below,
+// never the library at large.
+export function readDesiredMonitoring(): Record<string, number[]> {
+  try {
+    return JSON.parse(fs.readFileSync(readarrMonitoringStatePath(), 'utf8'));
+  } catch {
+    return {};
+  }
 }
 
 function persistDesiredMonitoring(authorId: number, bookIds: number[]): void {

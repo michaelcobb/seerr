@@ -305,6 +305,11 @@ interface BookSearchCandidate {
   workCount?: number;
   matchType: 'author' | 'book';
   matchTitle?: string;
+  // The matched book's own cover (from Open Library's work-search doc),
+  // when there is one -- lets the UI show the book's cover instead of the
+  // author's headshot for a card that matched by title, same reasoning as
+  // music.ts's fallbackImageUrl for a song match's Deezer artist photo.
+  matchCoverId?: number;
 }
 
 booksRoutes.get('/search', async (req, res, next) => {
@@ -366,6 +371,7 @@ booksRoutes.get('/search', async (req, res, next) => {
         name,
         matchType: 'book',
         matchTitle: doc.title,
+        matchCoverId: doc.cover_i,
       });
     });
 
@@ -388,6 +394,12 @@ booksRoutes.get('/search', async (req, res, next) => {
         // matched -- mirrors music.ts's matchType/matchTitle.
         matchType: candidate.matchType,
         matchTitle: candidate.matchTitle,
+        // The matched book's own cover, when Open Library has one -- lets
+        // the UI show that instead of the author's headshot for a card
+        // that matched by title (see BookSearchCandidate.matchCoverId).
+        matchCoverUrl: candidate.matchCoverId
+          ? openLibraryCoverUrl(candidate.matchCoverId)
+          : undefined,
       })),
     });
   } catch (e) {

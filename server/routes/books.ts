@@ -10,7 +10,10 @@ import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
+import { appDataPath } from '@server/utils/appDataVolume';
 import { Router } from 'express';
+import fs from 'fs';
+import path from 'path';
 
 /**
  * Book/audiobook search/discover/request.
@@ -132,6 +135,58 @@ function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
 // music.ts documents and works around for Lidarr; mirrored here with a
 // fire-and-forget re-assert a couple more times on a delay, rather than
 // blocking the response the person is waiting on.
+// Where readarr-autopilot's periodic reassert stage reads back "what
+// should stay monitored" -- see the "Readarr autopilot" section of the
+// Arr-stack autopilot setup guide. Readarr's own built-in "Refresh Author"
+// scheduled task re-derives monitoring from its metadata provider once a
+// day for EVERY author (confirmed live via its /api/v1/system/task list --
+// this isn't limited to a manual "Refresh & Scan" click), which silently
+// undoes whatever this route set. Seerr's own 20s/60s re-asserts
+// (scheduleSeriesMonitoringReassert) only cover the few minutes right after
+// a request; this file is the durable record that lets something running
+// continuously (the autopilot container, not Seerr itself) notice and
+// correct the drift for as long as the server keeps running, not just
+// right after a request.
+//
+// Shape: { "<authorId>": [bookId, bookId, ...] }. A given author's array
+// only ever grows (set union) as more series/books from that author get
+// requested -- this file never removes an id, so manually unmonitoring
+// something in Readarr's own UI will get silently re-monitored by the
+// autopilot on its next cycle. That's a deliberate tradeoff for now (see
+// the guide) -- there's no "stop tracking this one" mechanism yet.
+const READARR_MONITORING_STATE_FILENAME = 'readarr-monitoring.json';
+
+function readarrMonitoringStatePath(): string {
+  return path.join(appDataPath(), READARR_MONITORING_STATE_FILENAME);
+}
+
+function persistDesiredMonitoring(authorId: number, bookIds: number[]): void {
+  const statePath = readarrMonitoringStatePath();
+  let state: Record<string, number[]> = {};
+  try {
+    state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  } catch {
+    // File doesn't exist yet, or is corrupt -- start fresh either way. Not
+    // logged as an error: a missing file on first-ever request is normal.
+    state = {};
+  }
+
+  const key = String(authorId);
+  const existing = new Set(state[key] ?? []);
+  bookIds.forEach((id) => existing.add(id));
+  state[key] = Array.from(existing).sort((a, b) => a - b);
+
+  try {
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+  } catch (e) {
+    logger.warn('Book request: failed to persist desired-monitoring state', {
+      label: 'Books',
+      statePath,
+      errorMessage: e.message,
+    });
+  }
+}
+
 async function applySeriesOnlyMonitoring(
   readarr: { api: ReadarrAPI },
   authorId: number,
@@ -157,6 +212,12 @@ async function applySeriesOnlyMonitoring(
   const targetBookIds = matchedSeriesIds.length
     ? matchedSeriesIds
     : [existingBook.id];
+
+  // Record these as "should stay monitored" regardless of whether anything
+  // changes below -- this also covers the case where everything was
+  // already correctly monitored, so a drift-check later still has the full
+  // set to compare against.
+  persistDesiredMonitoring(authorId, targetBookIds);
 
   if (unmonitorOthers) {
     const targetIdSet = new Set(targetBookIds);

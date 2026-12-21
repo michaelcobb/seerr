@@ -83,15 +83,38 @@ function findMatchingBook(
   );
 }
 
-// All of an author's book ids that share the given series name, per
-// Readarr's own (Goodreads-sourced) seriesTitle field -- used to expand a
-// single-book request into "the whole series". Matched loosely for the same
-// reason findMatchingBook is: Goodreads' series naming can vary in
-// punctuation/case across entries in the same series.
+// Readarr's seriesTitle field (sourced from Goodreads) is often a COMPOUND
+// string listing several series at once, each with its own position number,
+// e.g. "The Stormlight Archive #4; The Cosmere Universe #15" -- a specific
+// series plus "The Cosmere Universe", the umbrella meta-series spanning
+// nearly everything this author has written. Two books later in the same
+// specific series carry different position numbers even for the identical
+// series name ("...Saga #1..." vs "...Saga #2..."), so comparing the raw
+// compound string would never group them together; comparing on every
+// component (including the umbrella one) would instead massively
+// over-match, grouping unrelated series that merely share a universe. So
+// only the first (most specific) listed series is used, with its position
+// number stripped.
+function primarySeriesName(seriesTitle: string): string {
+  const [first] = seriesTitle.split(';');
+  return (first ?? '').replace(/#[\d.]+\s*$/, '').trim();
+}
+
+// All of an author's book ids that share the same primary series name,
+// loosely matched for the same reason findMatchingBook is: Goodreads'
+// series naming can vary in punctuation/case across entries in the same
+// series. Used to expand a single-book request into "the whole series".
 function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
-  const target = normalizeTitle(seriesTitle);
+  const target = normalizeTitle(primarySeriesName(seriesTitle));
+  if (!target) {
+    return [];
+  }
   return books
-    .filter((b) => b.seriesTitle && normalizeTitle(b.seriesTitle) === target)
+    .filter(
+      (b) =>
+        b.seriesTitle &&
+        normalizeTitle(primarySeriesName(b.seriesTitle)) === target
+    )
     .map((b) => b.id);
 }
 
@@ -190,7 +213,12 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
           // mark siblings as requested together; /request below resolves
           // this independently at request time regardless, so a book not
           // yet in Readarr still expands to its series correctly once it is.
-          seriesTitle: match?.seriesTitle,
+          // Shown as just the primary series name (see primarySeriesName)
+          // -- Readarr's raw field is a compound "Series #N; Other #M" string
+          // that isn't meant for display.
+          seriesTitle: match?.seriesTitle
+            ? primarySeriesName(match.seriesTitle)
+            : undefined,
         };
       }),
       canRequest: !!readarr,
@@ -377,7 +405,7 @@ booksRoutes.post(
       }
 
       const seriesNote = matchedSeriesIds.length
-        ? ` (entire "${existingBook.seriesTitle}" series, ${targetBookIds.length} book${
+        ? ` (entire "${primarySeriesName(existingBook.seriesTitle ?? '')}" series, ${targetBookIds.length} book${
             targetBookIds.length === 1 ? '' : 's'
           })`
         : '';

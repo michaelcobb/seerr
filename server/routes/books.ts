@@ -292,20 +292,102 @@ function scheduleSeriesMonitoringReassert(
   }, delayMs).unref();
 }
 
+// One candidate author to show a card for, with the reason it matched the
+// query -- its own name, or a book title (mirrors music.ts's
+// MusicSearchCandidate/matchType, minus the pending-resolve machinery: an
+// Open Library work-search hit already carries a usable author name + id
+// directly, with no separate resolve step needed).
+interface BookSearchCandidate {
+  olid: string;
+  name: string;
+  birthDate?: string;
+  topWork?: string;
+  workCount?: number;
+  matchType: 'author' | 'book';
+  matchTitle?: string;
+}
+
 booksRoutes.get('/search', async (req, res, next) => {
   const query = (req.query.query as string | undefined) ?? '';
 
   try {
-    const authors = await openlibrary.searchAuthors(query);
+    // Open Library's author-name search alone misses a query that's a book
+    // TITLE rather than an author's name -- "The Phoenix Project" doesn't
+    // match "Gene Kim" as a name, even though it's his best-known book.
+    // search.json (searchWorks) covers that: it searches titles directly
+    // and gives back each work's primary author. Each source is isolated
+    // with its own catch, same reasoning as music.ts's artist/album/song
+    // fan-out -- a transient failure in one must not wipe out matches that
+    // already succeeded from the other.
+    const [authors, workDocs] = await Promise.all([
+      openlibrary.searchAuthors(query).catch((e) => {
+        logger.warn(
+          'Author-name matching unavailable for this search (Open Library failure) -- continuing with book-title matches only',
+          { label: 'Books', errorMessage: e.message }
+        );
+        return [];
+      }),
+      openlibrary.searchWorks(query).catch((e) => {
+        logger.warn(
+          'Book-title matching unavailable for this search (Open Library failure) -- continuing with author-name matches only',
+          { label: 'Books', errorMessage: e.message }
+        );
+        return [];
+      }),
+    ]);
 
-    return res.status(200).json({
-      results: authors.map((author) => ({
+    const candidatesByAuthor = new Map<string, BookSearchCandidate>();
+
+    // Direct author-name matches go in first, so a book-title match for the
+    // same author (added below) never displaces the richer author-name
+    // result (topWork/workCount/birthDate) for that same olid.
+    authors.forEach((author) => {
+      candidatesByAuthor.set(author.key, {
         olid: author.key,
         name: author.name,
         birthDate: author.birth_date,
         topWork: author.top_work,
         workCount: author.work_count,
-        imageUrl: openLibraryAuthorPhotoUrl(author.key),
+        matchType: 'author',
+      });
+    });
+
+    // Book-title matches fill in authors the name search didn't surface.
+    // Only the primary (first) credited author is used -- same convention
+    // music.ts's primaryCreditedArtist uses for a multi-artist credit.
+    workDocs.forEach((doc) => {
+      const olid = doc.author_key?.[0];
+      const name = doc.author_name?.[0];
+      if (!olid || !name || candidatesByAuthor.has(olid)) {
+        return;
+      }
+      candidatesByAuthor.set(olid, {
+        olid,
+        name,
+        matchType: 'book',
+        matchTitle: doc.title,
+      });
+    });
+
+    // Both sources already come back ranked by Open Library's own
+    // relevance, and Map iteration preserves insertion order -- so this is
+    // already author matches (in their own order) followed by book matches
+    // (in theirs), capped the same way searchAuthors' own page was.
+    const top = Array.from(candidatesByAuthor.values()).slice(0, 20);
+
+    return res.status(200).json({
+      results: top.map((candidate) => ({
+        olid: candidate.olid,
+        name: candidate.name,
+        birthDate: candidate.birthDate,
+        topWork: candidate.topWork,
+        workCount: candidate.workCount,
+        imageUrl: openLibraryAuthorPhotoUrl(candidate.olid),
+        // Why this author matched, for the UI to show as context (e.g.
+        // "Book: The Phoenix Project") when it wasn't their own name that
+        // matched -- mirrors music.ts's matchType/matchTitle.
+        matchType: candidate.matchType,
+        matchTitle: candidate.matchTitle,
       })),
     });
   } catch (e) {

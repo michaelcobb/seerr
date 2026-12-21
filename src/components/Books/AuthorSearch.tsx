@@ -14,9 +14,10 @@ import { useIntl } from 'react-intl';
 // debounced-search-on-type pattern.
 const messages = defineMessages('components.Books.AuthorSearch', {
   books: 'Books',
-  searchAuthors: 'Search for an author…',
+  searchAuthors: 'Search for an author or book title…',
   noResults: 'No authors found.',
   searching: 'Searching…',
+  matchBook: 'Book: {title}',
 });
 
 interface BookSearchResult {
@@ -26,6 +27,12 @@ interface BookSearchResult {
   topWork?: string;
   workCount?: number;
   imageUrl?: string;
+  // Why this author matched -- their own name, or one of their books (see
+  // server/routes/books.ts's /search route). Undefined-safe: an older
+  // cached response or a not-yet-updated server still renders fine without
+  // it, just without the "Book: ..." context line.
+  matchType?: 'author' | 'book';
+  matchTitle?: string;
 }
 
 const AuthorSearch = () => {
@@ -136,10 +143,18 @@ const AuthorSearch = () => {
                   <span className="font-semibold text-white">
                     {author.name}
                   </span>
-                  {author.topWork && (
+                  {author.matchType === 'book' && author.matchTitle ? (
                     <span className="text-sm text-gray-400">
-                      {author.topWork}
+                      {intl.formatMessage(messages.matchBook, {
+                        title: author.matchTitle,
+                      })}
                     </span>
+                  ) : (
+                    author.topWork && (
+                      <span className="text-sm text-gray-400">
+                        {author.topWork}
+                      </span>
+                    )
                   )}
                   <span className="mt-1 text-xs uppercase text-gray-500">
                     {[

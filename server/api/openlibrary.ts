@@ -40,6 +40,26 @@ interface OpenLibraryAuthorWorksResponse {
   entries: OpenLibraryWork[];
 }
 
+// One row of Open Library's general /search.json (works, not authors) --
+// used to find a book by TITLE rather than by its author's name, so a query
+// like "The Phoenix Project" surfaces Gene Kim the same way "Gene Kim"
+// itself would. author_name/author_key are parallel arrays (co-authored
+// works list more than one); searchWorks below lets a caller take just the
+// primary (first) one, the same convention music.ts's
+// primaryCreditedArtist uses for a multi-artist MusicBrainz credit.
+export interface OpenLibrarySearchDoc {
+  key: string; // "/works/OL456W"
+  title: string;
+  author_name?: string[];
+  author_key?: string[]; // bare ids ("OL123A"), same as searchAuthors' key
+  first_publish_year?: number;
+  cover_i?: number;
+}
+
+interface OpenLibrarySearchResponse {
+  docs: OpenLibrarySearchDoc[];
+}
+
 function bioText(bio: OpenLibraryAuthorDetail['bio']): string | undefined {
   if (!bio) return undefined;
   return typeof bio === 'string' ? bio : bio.value;
@@ -95,6 +115,37 @@ class OpenLibraryAPI extends ExternalAPI {
         `[Open Library] Failed to search authors: ${e.message}`,
         { cause: e }
       );
+    }
+  };
+
+  // Capped at 20 for the same reason searchAuthors is -- matches the page
+  // size the rest of Seerr's search results use, and Open Library already
+  // ranks its own search.json results by relevance.
+  public searchWorks = async (
+    query: string
+  ): Promise<OpenLibrarySearchDoc[]> => {
+    if (!query.trim()) {
+      return [];
+    }
+
+    try {
+      const data = await this.get<OpenLibrarySearchResponse>(
+        '/search.json',
+        {
+          params: {
+            q: query,
+            fields: 'key,title,author_name,author_key,first_publish_year,cover_i',
+            limit: 20,
+          },
+        },
+        21600
+      );
+
+      return data.docs;
+    } catch (e) {
+      throw new Error(`[Open Library] Failed to search works: ${e.message}`, {
+        cause: e,
+      });
     }
   };
 

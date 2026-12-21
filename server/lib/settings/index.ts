@@ -97,6 +97,11 @@ export interface RadarrSettings extends DVRSettings {
 // card (connection storage + "Test" button), not a request flow.
 export type LidarrSettings = DVRSettings;
 
+// Same as Lidarr -- Readarr adds nothing on top of the base DVR connection
+// fields, and this backs the audiobook/ebook request pipeline the same way
+// LidarrSettings backs the music one (see routes/books.ts).
+export type ReadarrSettings = DVRSettings;
+
 export interface SonarrSettings extends DVRSettings {
   seriesType: 'standard' | 'daily' | 'anime';
   animeSeriesType: 'standard' | 'daily' | 'anime';
@@ -399,6 +404,7 @@ export interface AllSettings {
   radarr: RadarrSettings[];
   sonarr: SonarrSettings[];
   lidarr: LidarrSettings[];
+  readarr: ReadarrSettings[];
   public: PublicSettings;
   notifications: NotificationSettings;
   jobs: Record<JobId, JobSettings>;
@@ -479,6 +485,7 @@ class Settings {
       radarr: [],
       sonarr: [],
       lidarr: [],
+      readarr: [],
       public: {
         initialized: false,
       },
@@ -727,6 +734,14 @@ class Settings {
 
   set lidarr(data: LidarrSettings[]) {
     this.data.lidarr = data;
+  }
+
+  get readarr(): ReadarrSettings[] {
+    return this.data.readarr;
+  }
+
+  set readarr(data: ReadarrSettings[]) {
+    this.data.readarr = data;
   }
 
   get public(): PublicSettings {

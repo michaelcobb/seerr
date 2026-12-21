@@ -8,6 +8,8 @@ export type AvailableCacheIds =
   | 'lidarr'
   | 'musicbrainz'
   | 'fanarttv'
+  | 'readarr'
+  | 'openlibrary'
   | 'rt'
   | 'imdb'
   | 'github'
@@ -32,10 +34,14 @@ const TMDB_SCAN_MAX_KEYS = 2000;
 const RADARR_MAX_KEYS = 64;
 const SONARR_MAX_KEYS = 64;
 const LIDARR_MAX_KEYS = 64;
+const READARR_MAX_KEYS = 64;
 
 // One key per search term plus one per artist/release-group lookup.
 const MUSICBRAINZ_MAX_KEYS = 2000;
 const FANARTTV_MAX_KEYS = 2000;
+
+// One key per author search term, author detail lookup, and author works page.
+const OPENLIBRARY_MAX_KEYS = 2000;
 
 // One key per searched title, each holding twenty search hits.
 const RT_MAX_KEYS = 500;
@@ -236,6 +242,7 @@ class CacheManager {
     radarr: new Cache('radarr', 'Radarr API', { max: RADARR_MAX_KEYS }),
     sonarr: new Cache('sonarr', 'Sonarr API', { max: SONARR_MAX_KEYS }),
     lidarr: new Cache('lidarr', 'Lidarr API', { max: LIDARR_MAX_KEYS }),
+    readarr: new Cache('readarr', 'Readarr API', { max: READARR_MAX_KEYS }),
     musicbrainz: new Cache('musicbrainz', 'MusicBrainz API', {
       stdTtl: 21600,
       max: MUSICBRAINZ_MAX_KEYS,
@@ -243,6 +250,10 @@ class CacheManager {
     fanarttv: new Cache('fanarttv', 'Fanart.tv API', {
       stdTtl: 21600,
       max: FANARTTV_MAX_KEYS,
+    }),
+    openlibrary: new Cache('openlibrary', 'Open Library API', {
+      stdTtl: 21600,
+      max: OPENLIBRARY_MAX_KEYS,
     }),
     rt: new Cache('rt', 'Rotten Tomatoes API', {
       stdTtl: 43200,

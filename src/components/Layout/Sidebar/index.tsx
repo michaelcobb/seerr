@@ -7,6 +7,7 @@ import { Transition, TransitionChild } from '@headlessui/react';
 import {
   ClockIcon,
   CogIcon,
+  BookOpenIcon,
   ExclamationTriangleIcon,
   EyeSlashIcon,
   FilmIcon,
@@ -27,6 +28,7 @@ export const menuMessages = defineMessages('components.Layout.Sidebar', {
   browsemovies: 'Movies',
   browsetv: 'Series',
   browsemusic: 'Music',
+  browsebooks: 'Books',
   requests: 'Requests',
   blocklist: 'Blocklist',
   issues: 'Issues',
@@ -78,6 +80,13 @@ const SidebarLinks: SidebarLinkProps[] = [
     messagesKey: 'browsemusic',
     svgIcon: <MusicalNoteIcon className="mr-3 h-6 w-6" />,
     activeRegExp: /^\/music/,
+    requiredPermission: Permission.REQUEST,
+  },
+  {
+    href: '/books',
+    messagesKey: 'browsebooks',
+    svgIcon: <BookOpenIcon className="mr-3 h-6 w-6" />,
+    activeRegExp: /^\/books/,
     requiredPermission: Permission.REQUEST,
   },
   {

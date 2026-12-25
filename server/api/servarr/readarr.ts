@@ -45,6 +45,8 @@ export interface ReadarrAuthor extends ReadarrAuthorLookupResult {
   path?: string;
   qualityProfileId: number;
   metadataProfileId: number;
+  // What Readarr does with books it discovers for this author later on.
+  monitorNewItems?: 'all' | 'none' | 'new';
 }
 
 export interface ReadarrBook {
@@ -62,6 +64,7 @@ export interface ReadarrBook {
   // reader asking for one volume of a series almost always wants the rest
   // of it too. Absent entirely for standalone books.
   seriesTitle?: string;
+  statistics?: { bookFileCount: number };
 }
 
 /**
@@ -84,6 +87,22 @@ function normalizeAuthorNameForMatch(name: string): string[] {
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((token) => token.length > 1); // drop initials/punctuation remnants
+}
+
+// "Brian Herbert" and "Frank Herbert" share a surname but are different
+// people, so the first names must agree too -- either the same name, or an
+// initial standing in for it ("J.K." / "Joanne").
+function firstNamesCompatible(a: string, b: string): boolean {
+  const first = (name: string) =>
+    name
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean)[0] ?? '';
+  const [x, y] = [first(a), first(b)];
+
+  return x === y || ((x.length === 1 || y.length === 1) && x[0] === y[0]);
 }
 
 function scoreAuthorNameMatch(
@@ -109,7 +128,7 @@ function scoreAuthorNameMatch(
     requestedTokens[requestedTokens.length - 1] ===
     candidateTokens[candidateTokens.length - 1];
 
-  if (!surnameMatches) {
+  if (!surnameMatches || !firstNamesCompatible(requestedName, candidateName)) {
     return 0;
   }
 
@@ -194,12 +213,13 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
 
   public setAuthorMonitored = async (
     author: ReadarrAuthor,
-    monitored: boolean
+    monitored: boolean,
+    monitorNewItems = author.monitorNewItems
   ): Promise<ReadarrAuthor> => {
     try {
       const response = await this.axios.put<ReadarrAuthor>(
         `/author/${author.id}`,
-        { ...author, monitored }
+        { ...author, monitored, monitorNewItems }
       );
 
       return response.data;
@@ -260,6 +280,10 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
         rootFolderPath: options.rootFolderPath,
         tags: options.tags ?? [],
         monitored: true,
+        // Readarr defaults this to 'all', which monitors (and downloads) the
+        // rest of the author's catalog as it is discovered, even when the
+        // add itself asked for no books.
+        monitorNewItems: options.monitor ?? 'all',
         addOptions: {
           monitor: options.monitor ?? 'all',
           searchForMissingBooks: options.searchForMissingBooks ?? true,
@@ -288,6 +312,23 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
       return response.data;
     } catch (e) {
       throw new Error(`[Readarr] Failed to retrieve books: ${e.message}`, {
+        cause: e,
+      });
+    }
+  };
+
+  /** Ids of the books that are downloading or waiting to be imported. */
+  public getQueuedBookIds = async (): Promise<Set<number>> => {
+    try {
+      const response = await this.axios.get<{
+        records: { bookId?: number }[];
+      }>('/queue', { params: { pageSize: 1000 } });
+
+      return new Set(
+        response.data.records.flatMap((r) => (r.bookId ? [r.bookId] : []))
+      );
+    } catch (e) {
+      throw new Error(`[Readarr] Failed to retrieve queue: ${e.message}`, {
         cause: e,
       });
     }

@@ -6086,7 +6086,9 @@ paths:
         When title (an Open Library work title) is given, only that one
         book is monitored/searched instead of the author's whole
         bibliography -- adding the author first, unmonitored, if Readarr
-        doesn't already have them.
+        doesn't already have them. The request goes to every configured
+        Readarr server (e.g. one for audiobooks and one for ebooks), and
+        succeeds if at least one of them accepts it.
       tags:
         - books
       requestBody:

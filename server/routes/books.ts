@@ -7,6 +7,7 @@ import OpenLibraryAPI, {
 import type { ReadarrAuthor, ReadarrAuthorLookupResult, ReadarrBook } from '@server/api/servarr/readarr';
 import ReadarrAPI, { pickBestAuthorMatch } from '@server/api/servarr/readarr';
 import { Permission } from '@server/lib/permissions';
+import type { ReadarrSettings } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
@@ -19,9 +20,11 @@ import path from 'path';
  * Book/audiobook search/discover/request.
  *
  * Same "direct add" relationship as music.ts has with Lidarr: search Open
- * Library for an author, show their works, then ask the default Readarr
+ * Library for an author, show their works, then ask every configured Readarr
  * server to add+monitor the matching author/book, which makes Readarr go
- * search for and grab it. No Seerr-side request/approval record -- status
+ * search for and grab it. Readarr allows one format per author, so getting
+ * both the audiobook and the ebook takes one server for each; the server's
+ * name in Settings is what the UI labels its status with. No Seerr-side request/approval record -- status
  * is always read live from Readarr.
  *
  * Unlike music.ts, there's no shared id space to match a search result
@@ -84,23 +87,23 @@ async function hasRealAuthorPhoto(olid: string): Promise<boolean> {
   return check;
 }
 
-function getDefaultReadarr() {
-  const settings = getSettings();
-  const readarrSettings =
-    settings.readarr.find((r) => r.isDefault && !r.is4k) ??
-    settings.readarr[0];
+interface BookServer {
+  settings: ReadarrSettings;
+  api: ReadarrAPI;
+}
 
-  if (!readarrSettings) {
-    return undefined;
-  }
-
-  return {
-    settings: readarrSettings,
-    api: new ReadarrAPI({
-      apiKey: readarrSettings.apiKey,
-      url: ReadarrAPI.buildUrl(readarrSettings, '/api/v1'),
-    }),
-  };
+// Every server a request goes to, default first.
+function getBookServers(): BookServer[] {
+  return getSettings()
+    .readarr.filter((r) => !r.is4k)
+    .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
+    .map((settings) => ({
+      settings,
+      api: new ReadarrAPI({
+        apiKey: settings.apiKey,
+        url: ReadarrAPI.buildUrl(settings, '/api/v1'),
+      }),
+    }));
 }
 
 // Normalizes a title/name for a loose equality check -- strips
@@ -111,26 +114,46 @@ function getDefaultReadarr() {
 // curated, so an exact string match is too strict.
 function normalizeTitle(title: string): string {
   return title
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/['\u2019]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
 
-function findMatchingBook(
+// The title with its subtitle, bracketed note, etc. cut off, once for each
+// place it could be cut: "Emma: A Novel (Annotated)" gives "emma" and
+// "emma a novel".
+function titlesWithoutSubtitle(title: string): string[] {
+  return Array.from(title.matchAll(/[:;,([/]|\s[-\u2013\u2014]\s/g), (m) =>
+    normalizeTitle(title.slice(0, m.index))
+  ).filter(Boolean);
+}
+
+export function findMatchingBook(
   books: ReadarrBook[],
   title: string
 ): ReadarrBook | undefined {
   const target = normalizeTitle(title);
+  if (!target) {
+    return undefined;
+  }
+
+  // Goodreads and Open Library often disagree on whether to include the
+  // subtitle, so fall back to comparing without it. Only a real subtitle
+  // counts: "Dune" must not match "Dune Messiah", nor "Harry Potter" every
+  // book in the series. The shortest candidate is the one with least extra.
+  const targetWithoutSubtitle = titlesWithoutSubtitle(title);
   return (
     books.find((b) => normalizeTitle(b.title) === target) ??
-    // Fall back to a "starts with" match -- a subtitle Goodreads kept and
-    // Open Library trimmed (or vice versa) is common enough that an exact
-    // match alone would miss real matches.
-    books.find(
-      (b) =>
-        normalizeTitle(b.title).startsWith(target) ||
-        target.startsWith(normalizeTitle(b.title))
-    )
+    books
+      .filter(
+        (b) =>
+          titlesWithoutSubtitle(b.title).includes(target) ||
+          targetWithoutSubtitle.includes(normalizeTitle(b.title))
+      )
+      .sort((a, b) => a.title.length - b.title.length)[0]
   );
 }
 
@@ -190,7 +213,7 @@ function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
 // day for EVERY author (confirmed live via its /api/v1/system/task list --
 // this isn't limited to a manual "Refresh & Scan" click), which silently
 // undoes whatever this route set. Seerr's own 20s/60s re-asserts
-// (scheduleSeriesMonitoringReassert) only cover the few minutes right after
+// (scheduleMonitoringReassert) only cover the few minutes right after
 // a request; this file is the durable record that lets something running
 // continuously (the autopilot container, not Seerr itself) notice and
 // correct the drift for as long as the server keeps running, not just
@@ -202,22 +225,38 @@ function seriesBookIds(books: ReadarrBook[], seriesTitle: string): number[] {
 // something in Readarr's own UI will get silently re-monitored by the
 // autopilot on its next cycle. That's a deliberate tradeoff for now (see
 // the guide) -- there's no "stop tracking this one" mechanism yet.
-const READARR_MONITORING_STATE_FILENAME = 'readarr-monitoring.json';
-
-function readarrMonitoringStatePath(): string {
-  return path.join(appDataPath(), READARR_MONITORING_STATE_FILENAME);
+//
+// Author/book ids are only unique within one Readarr server, so each server
+// has its own file. The first server (id 0) keeps the original name, which is
+// the one readarr-autopilot is configured to read.
+function readarrMonitoringStatePath(serverId: number): string {
+  return path.join(
+    appDataPath(),
+    serverId === 0
+      ? 'readarr-monitoring.json'
+      : `readarr-monitoring-${serverId}.json`
+  );
 }
 
-function persistDesiredMonitoring(authorId: number, bookIds: number[]): void {
-  const statePath = readarrMonitoringStatePath();
-  let state: Record<string, number[]> = {};
+function readDesiredMonitoring(serverId: number): Record<string, number[]> {
   try {
-    state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    return JSON.parse(
+      fs.readFileSync(readarrMonitoringStatePath(serverId), 'utf8')
+    );
   } catch {
     // File doesn't exist yet, or is corrupt -- start fresh either way. Not
     // logged as an error: a missing file on first-ever request is normal.
-    state = {};
+    return {};
   }
+}
+
+function persistDesiredMonitoring(
+  serverId: number,
+  authorId: number,
+  bookIds: number[]
+): void {
+  const statePath = readarrMonitoringStatePath(serverId);
+  const state = readDesiredMonitoring(serverId);
 
   const key = String(authorId);
   const existing = new Set(state[key] ?? []);
@@ -236,7 +275,7 @@ function persistDesiredMonitoring(authorId: number, bookIds: number[]): void {
 }
 
 async function applySeriesOnlyMonitoring(
-  readarr: { api: ReadarrAPI },
+  readarr: BookServer,
   authorId: number,
   targetTitle: string,
   { unmonitorOthers }: { unmonitorOthers: boolean }
@@ -265,12 +304,16 @@ async function applySeriesOnlyMonitoring(
   // changes below -- this also covers the case where everything was
   // already correctly monitored, so a drift-check later still has the full
   // set to compare against.
-  persistDesiredMonitoring(authorId, targetBookIds);
+  persistDesiredMonitoring(readarr.settings.id, authorId, targetBookIds);
 
   if (unmonitorOthers) {
-    const targetIdSet = new Set(targetBookIds);
+    // Includes this author's earlier requests: two books requested close
+    // together must not cancel each other out.
+    const requestedIds = new Set(
+      readDesiredMonitoring(readarr.settings.id)[String(authorId)]
+    );
     const otherBookIds = books
-      .filter((b) => !targetIdSet.has(b.id))
+      .filter((b) => !requestedIds.has(b.id))
       .map((b) => b.id);
     if (otherBookIds.length) {
       await readarr.api.monitorBooks(otherBookIds, false);
@@ -297,7 +340,7 @@ async function applySeriesOnlyMonitoring(
 
   // existingBook was fetched before the monitorBooks call above set it
   // monitored -- returning it as-is would report its stale pre-call
-  // monitored value to callers (scheduleSeriesMonitoringReassert logs
+  // monitored value to callers (scheduleMonitoringReassert logs
   // exactly this to confirm the fix stuck), which would make a real
   // failure and a successful re-assert look identical in the logs.
   return {
@@ -307,37 +350,47 @@ async function applySeriesOnlyMonitoring(
   };
 }
 
-function scheduleSeriesMonitoringReassert(
-  readarr: { api: ReadarrAPI },
+// Applies to an author some other request or Readarr's own disk scan added a
+// moment ago just as much as to one added here: the first refresh finishes by
+// applying the "monitor nothing" the author was added with, which drops the
+// requested book too. It can take minutes for a prolific author, hence the
+// spread. Later refreshes leave monitoring alone. Does nothing (and searches
+// nothing) when the books are still monitored.
+const MONITORING_REASSERT_DELAYS_MS = [60_000, 300_000, 900_000, 3_600_000];
+
+function scheduleMonitoringReassert(
+  readarr: BookServer,
   authorId: number,
-  targetTitle: string,
-  delayMs: number
+  targetTitle: string
 ) {
-  setTimeout(() => {
-    applySeriesOnlyMonitoring(readarr, authorId, targetTitle, {
-      unmonitorOthers: true,
-    })
-      .then((result) => {
-        logger.info('Book request: delayed re-assert of monitoring', {
-          label: 'Books',
-          authorId,
-          targetTitle,
-          delayMs,
-          found: !!result,
-          monitored: result?.book.monitored,
-          seriesSize: result?.seriesSize,
-        });
+  for (const delayMs of MONITORING_REASSERT_DELAYS_MS) {
+    setTimeout(() => {
+      applySeriesOnlyMonitoring(readarr, authorId, targetTitle, {
+        unmonitorOthers: false,
       })
-      .catch((e) => {
-        logger.warn('Book request: delayed re-assert failed', {
-          label: 'Books',
-          authorId,
-          targetTitle,
-          delayMs,
-          errorMessage: e.message,
+        .then((result) => {
+          if (!result || result.newlyMonitoredCount) {
+            logger.info('Book request: restored monitoring', {
+              label: 'Books',
+              server: readarr.settings.name,
+              authorId,
+              targetTitle,
+              found: !!result,
+              restored: result?.newlyMonitoredCount,
+            });
+          }
+        })
+        .catch((e) => {
+          logger.warn('Book request: monitoring check failed', {
+            label: 'Books',
+            server: readarr.settings.name,
+            authorId,
+            targetTitle,
+            errorMessage: e.message,
+          });
         });
-      });
-  }, delayMs).unref();
+    }, delayMs).unref();
+  }
 }
 
 // Frankl incident follow-up (2026-12-23): even the extended ~29s
@@ -359,7 +412,7 @@ const BACKGROUND_BOOK_MATCH_POLL_DELAYS_MS = [
 ]; // ~6 minutes, on top of the ~29s synchronous window already spent
 
 function scheduleBackgroundBookMatch(
-  readarr: { api: ReadarrAPI },
+  readarr: BookServer,
   authorId: number,
   title: string,
   userId: number | undefined
@@ -376,14 +429,15 @@ function scheduleBackgroundBookMatch(
       });
       if (result) {
         logger.info(
-          `Book request: background match succeeded for "${title}" (author ${authorId})`,
+          `Book request (${readarr.settings.name}): background match succeeded for "${title}" (author ${authorId})`,
           { label: 'Books', userId, monitored: result.book.monitored }
         );
+        scheduleMonitoringReassert(readarr, authorId, title);
         return;
       }
     }
     logger.warn(
-      `Book request: background match gave up for "${title}" (author ${authorId}) -- Readarr's metadata provider never surfaced a matching book`,
+      `Book request (${readarr.settings.name}): background match gave up for "${title}" (author ${authorId}) -- Readarr's metadata provider never surfaced a matching book`,
       { label: 'Books', userId }
     );
   })().catch((e) => {
@@ -396,6 +450,52 @@ function scheduleBackgroundBookMatch(
   });
 }
 
+// Readarr's metadata lookups can outlast this API client's timeout the first
+// time an author is seen, then answer quickly once Readarr has them cached.
+// These only run in the background, so waiting and asking again is free, and
+// giving up would silently drop the request.
+const LOOKUP_ATTEMPTS = 4;
+const LOOKUP_RETRY_DELAY_MS = 15_000;
+
+async function lookupAuthorWithRetry(
+  readarr: BookServer,
+  authorName: string
+): Promise<ReadarrAuthorLookupResult | undefined> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readarr.api.lookupAuthorByName(authorName);
+    } catch (e) {
+      if (attempt >= LOOKUP_ATTEMPTS) {
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, LOOKUP_RETRY_DELAY_MS));
+    }
+  }
+}
+
+// A failed add may still have worked: Readarr carries on after the client
+// times out, and another request may have added the same author first.
+async function addOrFindAuthor(
+  readarr: BookServer,
+  options: Parameters<ReadarrAPI['addAuthor']>[0]
+): Promise<ReadarrAuthor> {
+  try {
+    return await readarr.api.addAuthor(options);
+  } catch (e) {
+    for (let attempt = 1; attempt <= LOOKUP_ATTEMPTS; attempt++) {
+      const authors = await readarr.api.getAuthors().catch(() => []);
+      const added = authors.find(
+        (a) => a.foreignAuthorId === options.author.foreignAuthorId
+      );
+      if (added) {
+        return added;
+      }
+      await new Promise((r) => setTimeout(r, LOOKUP_RETRY_DELAY_MS));
+    }
+    throw e;
+  }
+}
+
 // Frankl incident, final form (2026-12-23): addAuthor() itself can take
 // 30-40+ seconds for a prolific author (Readarr's own synchronous-ish
 // Goodreads lookup during add) -- on its own this already eats most of the
@@ -406,21 +506,14 @@ function scheduleBackgroundBookMatch(
 // delegating the actual matching/polling to scheduleBackgroundBookMatch
 // once the author exists.
 function scheduleBackgroundAuthorAddAndMatch(
-  readarr: {
-    api: ReadarrAPI;
-    settings: {
-      activeProfileId: number;
-      activeDirectory: string;
-      tags?: number[];
-    };
-  },
+  readarr: BookServer,
   lookup: ReadarrAuthorLookupResult,
   title: string,
   userId: number | undefined
 ) {
   (async () => {
     const metadataProfiles = await readarr.api.getMetadataProfiles();
-    const added = await readarr.api.addAuthor({
+    const added = await addOrFindAuthor(readarr, {
       author: lookup,
       qualityProfileId: readarr.settings.activeProfileId,
       metadataProfileId: metadataProfiles[0]?.id ?? 1,
@@ -430,7 +523,7 @@ function scheduleBackgroundAuthorAddAndMatch(
       searchForMissingBooks: false,
     });
     logger.info(
-      `Book request: background author add succeeded for "${lookup.authorName}" (author ${added.id}) -- now waiting for "${title}" to appear`,
+      `Book request (${readarr.settings.name}): background author add succeeded for "${lookup.authorName}" (author ${added.id}) -- now waiting for "${title}" to appear`,
       { label: 'Books', userId }
     );
     scheduleBackgroundBookMatch(readarr, added.id, title, userId);
@@ -445,14 +538,7 @@ function scheduleBackgroundAuthorAddAndMatch(
 }
 
 function scheduleBackgroundAuthorLookupAddAndMatch(
-  readarr: {
-    api: ReadarrAPI;
-    settings: {
-      activeProfileId: number;
-      activeDirectory: string;
-      tags?: number[];
-    };
-  },
+  readarr: BookServer,
   authorName: string,
   title: string | undefined,
   userId: number | undefined
@@ -466,11 +552,11 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
     // local getAuthors() check has already come back empty, so this is the
     // genuinely-unknown-locally path; it must still never block the HTTP
     // response the caller already sent.
-    const lookup = await readarr.api.lookupAuthorByName(authorName);
+    const lookup = await lookupAuthorWithRetry(readarr, authorName);
 
     if (!lookup) {
       logger.warn(
-        `Book request: background author lookup found no Readarr metadata-provider match for "${authorName}"`,
+        `Book request (${readarr.settings.name}): background author lookup found no Readarr metadata-provider match for "${authorName}"`,
         { label: 'Books', userId, title }
       );
       return;
@@ -488,8 +574,11 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
         const unmonitoredBookIds = books
           .filter((b) => !b.monitored)
           .map((b) => b.id);
-        if (!readarrAuthor.monitored) {
-          await readarr.api.setAuthorMonitored(readarrAuthor, true);
+        if (
+          !readarrAuthor.monitored ||
+          readarrAuthor.monitorNewItems === 'none'
+        ) {
+          await readarr.api.setAuthorMonitored(readarrAuthor, true, 'all');
         }
         if (unmonitoredBookIds.length) {
           await readarr.api.monitorBooks(unmonitoredBookIds, true);
@@ -513,7 +602,7 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
     }
 
     const metadataProfiles = await readarr.api.getMetadataProfiles();
-    const added = await readarr.api.addAuthor({
+    const added = await addOrFindAuthor(readarr, {
       author: lookup,
       qualityProfileId: readarr.settings.activeProfileId,
       metadataProfileId: metadataProfiles[0]?.id ?? 1,
@@ -711,6 +800,29 @@ booksRoutes.get('/search', async (req, res, next) => {
   }
 });
 
+type BookStatus = 'available' | 'downloading' | 'requested' | 'none';
+
+function hasFile(book?: ReadarrBook): boolean {
+  return !!book?.statistics?.bookFileCount;
+}
+
+function bookIsAdded(book?: ReadarrBook): boolean {
+  return !!book?.monitored || hasFile(book);
+}
+
+function bookStatus(book?: ReadarrBook, queued?: Set<number>): BookStatus {
+  if (!book) {
+    return 'none';
+  }
+  if (hasFile(book)) {
+    return 'available';
+  }
+  if (queued?.has(book.id)) {
+    return 'downloading';
+  }
+  return book.monitored ? 'requested' : 'none';
+}
+
 booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
   try {
     const [author, works] = await Promise.all([
@@ -726,31 +838,38 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
     // shared id to key a Set by the way monitoredAlbumIds keys off
     // foreignAlbumId, so this instead checks each work against the live
     // Readarr book list directly.
-    let alreadyAdded = false;
-    let readarrBooks: ReadarrBook[] = [];
-    const readarr = getDefaultReadarr();
-    if (readarr) {
-      try {
-        const existing = await readarr.api.getAuthors();
-        const existingAuthor = existing.find(
-          (a) => a.authorName.toLowerCase() === author.name.toLowerCase()
-        );
-        alreadyAdded = !!existingAuthor;
-
-        if (existingAuthor) {
-          readarrBooks = await readarr.api.getBooks(existingAuthor.id);
+    const servers = await Promise.all(
+      getBookServers().map(async (readarr) => {
+        const { name } = readarr.settings;
+        try {
+          const existingAuthor = pickBestAuthorMatch(
+            author.name,
+            await readarr.api.getAuthors()
+          );
+          if (!existingAuthor) {
+            return { name, hasAuthor: false, books: [] as ReadarrBook[] };
+          }
+          const [books, queued] = await Promise.all([
+            readarr.api.getBooks(existingAuthor.id),
+            readarr.api.getQueuedBookIds(),
+          ]);
+          return { name, hasAuthor: true, books, queued };
+        } catch (e) {
+          // Don't fail the whole author page just because the live Readarr
+          // status check failed -- same tolerance music.ts's artist page has.
+          logger.warn('Failed to check Readarr for an existing author', {
+            label: 'Books',
+            server: name,
+            errorMessage: e.message,
+          });
+          return { name, hasAuthor: false, books: [] as ReadarrBook[] };
         }
-      } catch (e) {
-        // Don't fail the whole author page just because the live Readarr
-        // status check failed -- same tolerance music.ts's artist page has.
-        logger.warn('Failed to check Readarr for an existing author', {
-          label: 'Books',
-          errorMessage: e.message,
-        });
-      }
-    }
+      })
+    );
 
-    const sortedWorks = [...works].sort((a, b) =>
+    // Open Library has the odd work with no title; there is nothing to show
+    // or request for those.
+    const sortedWorks = works.filter((work) => work.title).sort((a, b) =>
       (b.first_publish_date ?? '').localeCompare(a.first_publish_date ?? '')
     );
 
@@ -763,9 +882,12 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
         ? openLibraryAuthorPhotoUrl(author.key)
         : undefined,
       works: sortedWorks.map((work: OpenLibraryWork) => {
-        const match = readarrBooks.length
-          ? findMatchingBook(readarrBooks, work.title)
-          : undefined;
+        const matches = servers.map((server) => ({
+          server,
+          book: findMatchingBook(server.books, work.title),
+        }));
+        const seriesTitle = matches.find((m) => m.book?.seriesTitle)?.book
+          ?.seriesTitle;
         return {
           id: work.key,
           title: work.title,
@@ -773,7 +895,14 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
           coverUrl: work.covers?.[0]
             ? openLibraryCoverUrl(work.covers[0])
             : undefined,
-          alreadyAdded: !!match?.monitored,
+          // Only once every server has it: a book that is there as an
+          // audiobook can still be requested to get the ebook.
+          alreadyAdded:
+            matches.length > 0 && matches.every((m) => bookIsAdded(m.book)),
+          formats: matches.map(({ server, book }) => ({
+            name: server.name,
+            status: bookStatus(book, server.queued),
+          })),
           // Only known once this book is already in Readarr's own DB (i.e.
           // the author has been added before) -- undefined otherwise, since
           // Open Library doesn't expose series groupings itself. The
@@ -784,13 +913,13 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
           // Shown as just the primary series name (see primarySeriesName)
           // -- Readarr's raw field is a compound "Series #N; Other #M" string
           // that isn't meant for display.
-          seriesTitle: match?.seriesTitle
-            ? primarySeriesName(match.seriesTitle)
+          seriesTitle: seriesTitle
+            ? primarySeriesName(seriesTitle)
             : undefined,
         };
       }),
-      canRequest: !!readarr,
-      alreadyAdded,
+      canRequest: servers.length > 0,
+      alreadyAdded: servers.length > 0 && servers.every((s) => s.hasAuthor),
     });
   } catch (e) {
     logger.error('Failed to retrieve Open Library author', {
@@ -801,13 +930,131 @@ booksRoutes.get<{ olid: string }>('/author/:olid', async (req, res, next) => {
   }
 });
 
+type RequestOutcome = 'requested' | 'alreadyAdded' | 'notFound' | 'failed';
+
+async function requestFromServer(
+  readarr: BookServer,
+  authorName: string,
+  title: string | undefined,
+  userId: number | undefined
+): Promise<RequestOutcome> {
+  // Fast path (2026-12-23, Frankl incident part 2): check Readarr's
+  // own local database first -- no external Goodreads proxy call --
+  // using the same surname-matching scorer used for Readarr's own
+  // /author/lookup results. Only when nothing local matches do we ever
+  // call the slow, Goodreads-backed lookupAuthorByName, and even then
+  // only in the background (see scheduleBackgroundAuthorLookupAddAndMatch
+  // below): that lookup alone has been observed taking up to Readarr's
+  // own 60s axios timeout, well past the Jellyfin Enhanced plugin's 45s
+  // HttpClient.Timeout.
+  const localAuthors = await readarr.api.getAuthors();
+  const localMatch = pickBestAuthorMatch(authorName, localAuthors);
+
+  if (!localMatch) {
+    scheduleBackgroundAuthorLookupAddAndMatch(
+      readarr,
+      authorName,
+      title,
+      userId
+    );
+    logger.info(
+      title
+        ? `Requested book "${title}" by "${authorName}" via ${readarr.settings.name} (resolving author in the background)`
+        : `Requested author "${authorName}" via ${readarr.settings.name} (resolving in the background)`,
+      { label: 'Books', userId }
+    );
+    return 'requested';
+  }
+
+  const authorId = localMatch.id;
+
+  if (!title) {
+    // Already exists in Readarr -- but possibly only because an
+    // earlier book-level request added it with monitor: 'none' and
+    // just that one book monitored. Same expand-what's-unmonitored
+    // logic as music.ts's whole-artist branch.
+    const books = await readarr.api.getBooks(authorId);
+    const unmonitoredBookIds = books
+      .filter((b) => !b.monitored)
+      .map((b) => b.id);
+
+    const watchesNewBooks =
+      localMatch.monitored && localMatch.monitorNewItems !== 'none';
+
+    if (watchesNewBooks && !unmonitoredBookIds.length) {
+      return 'alreadyAdded';
+    }
+
+    if (!watchesNewBooks) {
+      await readarr.api.setAuthorMonitored(localMatch, true, 'all');
+    }
+    if (unmonitoredBookIds.length) {
+      await readarr.api.monitorBooks(unmonitoredBookIds, true);
+      await readarr.api.searchBooks(unmonitoredBookIds);
+    }
+
+    logger.info(
+      `Expanded author "${localMatch.authorName}" to monitor its remaining books via ${readarr.settings.name}`,
+      { label: 'Books', userId }
+    );
+
+    return 'requested';
+  }
+
+  // Book-level request, author already known locally -- its catalog is
+  // already populated by Readarr, so this stays synchronous and fast.
+  const BOOK_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
+  let outcome:
+    | { status: 'found'; result: NonNullable<Awaited<ReturnType<typeof applySeriesOnlyMonitoring>>> }
+    | { status: 'not_found' } = { status: 'not_found' };
+  for (const delayMs of BOOK_LIST_RETRY_DELAYS_MS) {
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    const books = await readarr.api.getBooks(authorId);
+    if (!findMatchingBook(books, title)) continue;
+    const attempt = await applySeriesOnlyMonitoring(readarr, authorId, title, {
+      unmonitorOthers: false,
+    });
+    if (attempt) {
+      outcome = { status: 'found', result: attempt };
+      break;
+    }
+  }
+
+  if (outcome.status === 'not_found') {
+    return 'notFound';
+  }
+
+  const { result } = outcome;
+
+  if (!result.newlyMonitoredCount) {
+    // Every target book (the clicked one, and the rest of its series)
+    // was already monitored -- nothing new to do.
+    return 'alreadyAdded';
+  }
+
+  scheduleMonitoringReassert(readarr, authorId, title);
+
+  const seriesNote =
+    result.seriesSize > 1
+      ? ` (entire "${primarySeriesName(
+          result.book.seriesTitle ?? ''
+        )}" series, ${result.seriesSize} books)`
+      : '';
+  logger.info(
+    `Requested book "${result.book.title}" by "${localMatch.authorName}" via ${readarr.settings.name}${seriesNote}`,
+    { label: 'Books', userId }
+  );
+
+  return 'requested';
+}
+
 booksRoutes.post(
   '/request',
   isAuthenticated(Permission.REQUEST),
   async (req, res, next) => {
-    const readarr = getDefaultReadarr();
+    const servers = getBookServers();
 
-    if (!readarr) {
+    if (!servers.length) {
       return next({
         status: 412,
         message: 'No Readarr server is configured',
@@ -823,120 +1070,50 @@ booksRoutes.post(
       title?: string;
     };
 
-    try {
-      // Fast path (2026-12-23, Frankl incident part 2): check Readarr's
-      // own local database first -- no external Goodreads proxy call --
-      // using the same surname-matching scorer used for Readarr's own
-      // /author/lookup results. Only when nothing local matches do we ever
-      // call the slow, Goodreads-backed lookupAuthorByName, and even then
-      // only in the background (see scheduleBackgroundAuthorLookupAddAndMatch
-      // below): that lookup alone has been observed taking up to Readarr's
-      // own 60s axios timeout, well past the Jellyfin Enhanced plugin's 45s
-      // HttpClient.Timeout.
-      const localAuthors = await readarr.api.getAuthors();
-      const localMatch = pickBestAuthorMatch(authorName, localAuthors);
-
-      if (!localMatch) {
-        scheduleBackgroundAuthorLookupAddAndMatch(
-          readarr,
-          authorName,
-          title,
-          req.user?.id
-        );
-        logger.info(
-          title
-            ? `Requested book "${title}" by "${authorName}" via Readarr (resolving author in the background)`
-            : `Requested author "${authorName}" via Readarr (resolving in the background)`,
-          { label: 'Books', userId: req.user?.id }
-        );
-        return res.status(201).json({ alreadyAdded: false });
-      }
-
-      const authorId = localMatch.id;
-
-      if (!title) {
-        // Already exists in Readarr -- but possibly only because an
-        // earlier book-level request added it with monitor: 'none' and
-        // just that one book monitored. Same expand-what's-unmonitored
-        // logic as music.ts's whole-artist branch.
-        const books = await readarr.api.getBooks(authorId);
-        const unmonitoredBookIds = books
-          .filter((b) => !b.monitored)
-          .map((b) => b.id);
-
-        if (localMatch.monitored && !unmonitoredBookIds.length) {
-          return res.status(200).json({ alreadyAdded: true });
+    // Each server is independent: one being down, or not knowing the book,
+    // must not stop the other format from being requested.
+    const formats = await Promise.all(
+      servers.map(async (readarr) => {
+        const { name } = readarr.settings;
+        try {
+          return {
+            name,
+            outcome: await requestFromServer(
+              readarr,
+              authorName,
+              title,
+              req.user?.id
+            ),
+          };
+        } catch (e) {
+          logger.error('Failed to request author/book via Readarr', {
+            label: 'Books',
+            server: name,
+            errorMessage: e.message,
+          });
+          return { name, outcome: 'failed' as const };
         }
+      })
+    );
+    const any = (outcome: RequestOutcome) =>
+      formats.some((f) => f.outcome === outcome);
 
-        if (!localMatch.monitored) {
-          await readarr.api.setAuthorMonitored(localMatch, true);
-        }
-        if (unmonitoredBookIds.length) {
-          await readarr.api.monitorBooks(unmonitoredBookIds, true);
-          await readarr.api.searchBooks(unmonitoredBookIds);
-        }
-
-        logger.info(
-          `Expanded author "${localMatch.authorName}" to monitor its remaining books via Readarr`,
-          { label: 'Books', userId: req.user?.id }
-        );
-
-        return res.status(201).json({ alreadyAdded: false });
-      }
-
-      // Book-level request, author already known locally -- its catalog is
-      // already populated by Readarr, so this stays synchronous and fast.
-      const BOOK_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
-      let outcome:
-        | { status: 'found'; result: NonNullable<Awaited<ReturnType<typeof applySeriesOnlyMonitoring>>> }
-        | { status: 'not_found' } = { status: 'not_found' };
-      for (const delayMs of BOOK_LIST_RETRY_DELAYS_MS) {
-        if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
-        const books = await readarr.api.getBooks(authorId);
-        if (!findMatchingBook(books, title)) continue;
-        const attempt = await applySeriesOnlyMonitoring(readarr, authorId, title, {
-          unmonitorOthers: false,
-        });
-        if (attempt) {
-          outcome = { status: 'found', result: attempt };
-          break;
-        }
-      }
-
-      if (outcome.status === 'not_found') {
-        return next({
-          status: 404,
-          message: "Readarr's metadata provider has no match for this book",
-        });
-      }
-
-      const { result } = outcome;
-
-      if (!result.newlyMonitoredCount) {
-        // Every target book (the clicked one, and the rest of its series)
-        // was already monitored -- nothing new to do.
-        return res.status(200).json({ alreadyAdded: true });
-      }
-
-      const seriesNote =
-        result.seriesSize > 1
-          ? ` (entire "${primarySeriesName(
-              result.book.seriesTitle ?? ''
-            )}" series, ${result.seriesSize} books)`
-          : '';
-      logger.info(
-        `Requested book "${result.book.title}" by "${localMatch.authorName}" via Readarr${seriesNote}`,
-        { label: 'Books', userId: req.user?.id }
-      );
-
-      return res.status(201).json({ alreadyAdded: false });
-    } catch (e) {
-      logger.error('Failed to request author/book via Readarr', {
-        label: 'Books',
-        errorMessage: e.message,
-      });
-      next({ status: 500, message: 'Failed to add author/book to Readarr' });
+    if (any('requested')) {
+      return res.status(201).json({ alreadyAdded: false, formats });
     }
+    if (any('failed')) {
+      return next({
+        status: 500,
+        message: 'Failed to add author/book to Readarr',
+      });
+    }
+    if (any('notFound')) {
+      return next({
+        status: 404,
+        message: "Readarr's metadata provider has no match for this book",
+      });
+    }
+    return res.status(200).json({ alreadyAdded: true, formats });
   }
 );
 

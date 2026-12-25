@@ -1,3 +1,4 @@
+import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import Header from '@app/components/Common/Header';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
@@ -31,7 +32,17 @@ const messages = defineMessages('components.Books.AuthorDetails', {
   works: 'Books',
   noWorks: 'No books found for this author.',
   partOfSeries: 'Part of: {series}',
+  formatAvailable: '{format}: ready',
+  formatDownloading: '{format}: downloading',
+  formatRequested: '{format}: requested',
+  requestPartial: '"{title}" could not be requested from: {formats}.',
 });
+
+type FormatStatus = 'available' | 'downloading' | 'requested' | 'none';
+
+interface RequestResponse {
+  formats?: { name: string; outcome: string }[];
+}
 
 interface AuthorWork {
   id: string;
@@ -45,6 +56,8 @@ interface AuthorWork {
   // even for a book not yet in Readarr), so the UI labels and groups
   // accordingly.
   seriesTitle?: string;
+  // One entry per Readarr server, e.g. Audiobooks and Ebooks.
+  formats?: { name: string; status: FormatStatus }[];
 }
 
 interface AuthorDetailsResponse {
@@ -57,6 +70,20 @@ interface AuthorDetailsResponse {
   canRequest: boolean;
   alreadyAdded: boolean;
 }
+
+// After a request, whatever was not there yet now counts as requested.
+const markRequested = (
+  work: AuthorWork,
+  missed: string[] = []
+): AuthorWork => ({
+  ...work,
+  alreadyAdded: !missed.length,
+  formats: work.formats?.map((f) =>
+    f.status === 'none' && !missed.includes(f.name)
+      ? { ...f, status: 'requested' }
+      : f
+  ),
+});
 
 const AuthorDetails = () => {
   const intl = useIntl();
@@ -94,7 +121,7 @@ const AuthorDetails = () => {
       setAuthor({
         ...author,
         alreadyAdded: true,
-        works: author.works.map((w) => ({ ...w, alreadyAdded: true })),
+        works: author.works.map((w) => markRequested(w)),
       });
       addToast(
         intl.formatMessage(messages.requestAllSuccess, {
@@ -121,10 +148,13 @@ const AuthorDetails = () => {
 
     setRequestingWorkId(work.id);
     try {
-      await axios.post('/api/v1/books/request', {
-        authorName: author.name,
-        title: work.title,
-      });
+      const { data } = await axios.post<RequestResponse>(
+        '/api/v1/books/request',
+        { authorName: author.name, title: work.title }
+      );
+      const missed = (data.formats ?? [])
+        .filter((f) => f.outcome === 'failed' || f.outcome === 'notFound')
+        .map((f) => f.name);
       setAuthor({
         ...author,
         // The backend expands this into the whole series when the book
@@ -133,7 +163,7 @@ const AuthorDetails = () => {
         works: author.works.map((w) =>
           w.id === work.id ||
           (work.seriesTitle && w.seriesTitle === work.seriesTitle)
-            ? { ...w, alreadyAdded: true }
+            ? markRequested(w, missed)
             : w
         ),
       });
@@ -145,6 +175,15 @@ const AuthorDetails = () => {
           : intl.formatMessage(messages.requestSuccess, { title: work.title }),
         { appearance: 'success' }
       );
+      if (missed.length) {
+        addToast(
+          intl.formatMessage(messages.requestPartial, {
+            title: work.title,
+            formats: missed.join(', '),
+          }),
+          { appearance: 'warning' }
+        );
+      }
     } catch {
       addToast(
         intl.formatMessage(messages.requestError, { title: work.title }),
@@ -245,6 +284,28 @@ const AuthorDetails = () => {
                   </span>
                 )
               )}
+              <div className="mt-1 flex flex-wrap gap-1">
+                {work.formats?.map(
+                  (f) =>
+                    f.status !== 'none' && (
+                      <Badge
+                        key={f.name}
+                        badgeType={
+                          f.status === 'available' ? 'success' : 'default'
+                        }
+                      >
+                        {intl.formatMessage(
+                          f.status === 'available'
+                            ? messages.formatAvailable
+                            : f.status === 'downloading'
+                              ? messages.formatDownloading
+                              : messages.formatRequested,
+                          { format: f.name }
+                        )}
+                      </Badge>
+                    )
+                )}
+              </div>
             </div>
             {author.canRequest && (
               <Button

@@ -64,6 +64,83 @@ export interface ReadarrBook {
   seriesTitle?: string;
 }
 
+/**
+ * Readarr's /author/lookup proxies Goodreads' own fuzzy name search, which
+ * ranks results by Goodreads' own relevance scoring -- not by how closely
+ * the candidate's name actually matches what was searched for. For an
+ * uncommon name, especially one with a middle name/initial Open Library
+ * supplies but Goodreads doesn't expect, the top-ranked "hit" can be a
+ * completely unrelated author (e.g. searching "Viktor Emil Frankl" surfaces
+ * "Andrew Tengan" ahead of the real "Viktor E. Frankl" entry). Blindly
+ * trusting index 0, as this used to, silently attaches the request to the
+ * wrong person instead of failing. These helpers re-rank the candidates by
+ * actual name similarity to the search term before anything is trusted.
+ */
+function normalizeAuthorNameForMatch(name: string): string[] {
+  return name
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '') // strip accents
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length > 1); // drop initials/punctuation remnants
+}
+
+function scoreAuthorNameMatch(
+  requestedName: string,
+  candidateName: string
+): number {
+  const requestedTokens = normalizeAuthorNameForMatch(requestedName);
+  const candidateTokens = normalizeAuthorNameForMatch(candidateName);
+
+  if (requestedTokens.length === 0 || candidateTokens.length === 0) {
+    return 0;
+  }
+
+  const candidateTokenSet = new Set(candidateTokens);
+  const sharedTokenCount = requestedTokens.filter((token) =>
+    candidateTokenSet.has(token)
+  ).length;
+
+  // The surname is the strongest, least-ambiguous signal -- a shared first
+  // name alone (e.g. "Andrew") proves nothing. Require it before giving any
+  // credit for overall token overlap.
+  const surnameMatches =
+    requestedTokens[requestedTokens.length - 1] ===
+    candidateTokens[candidateTokens.length - 1];
+
+  if (!surnameMatches) {
+    return 0;
+  }
+
+  return sharedTokenCount / requestedTokens.length;
+}
+
+/**
+ * Picks the lookup candidate whose name actually matches the search term,
+ * instead of just trusting Goodreads' own relevance ranking. Returns
+ * undefined (treated upstream as "no match") rather than guessing, if no
+ * candidate's surname matches at all -- a clean miss is safer than silently
+ * attaching a request to the wrong author.
+ */
+export function pickBestAuthorMatch<T extends { authorName: string }>(
+  requestedName: string,
+  candidates: T[]
+): T | undefined {
+  let best: T | undefined;
+  let bestScore = 0;
+
+  for (const candidate of candidates) {
+    const score = scoreAuthorNameMatch(requestedName, candidate.authorName);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+
+  return best;
+}
+
 class ReadarrAPI extends ServarrBase<Record<string, never>> {
   constructor({ url, apiKey }: { url: string; apiKey: string }) {
     super({ url, apiKey, cacheName: 'readarr', apiName: 'Readarr' });
@@ -136,8 +213,10 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
 
   /**
    * Looks up an author by plain name text via Readarr's own metadata-
-   * provider lookup. Returns the single best (first) match, or undefined if
-   * nothing came back. Unlike Lidarr's lookupArtistByMbid, this can't ask
+   * provider lookup, then picks the candidate whose name best matches what
+   * was actually searched for -- see pickBestAuthorMatch above. Returns
+   * undefined if nothing came back, or if no candidate's surname matches the
+   * search term at all. Unlike Lidarr's lookupArtistByMbid, this can't ask
    * for an exact id match -- see the class-level comment -- so books.ts
    * should treat this as "best guess by name" and not assume it is always
    * the right author when a name is ambiguous/common.
@@ -151,7 +230,7 @@ class ReadarrAPI extends ServarrBase<Record<string, never>> {
         { params: { term: name } }
       );
 
-      return response.data[0];
+      return pickBestAuthorMatch(name, response.data);
     } catch (e) {
       throw new Error(
         `[Readarr] Failed to look up author "${name}": ${e.message}`,

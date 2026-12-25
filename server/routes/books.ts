@@ -274,10 +274,16 @@ function persistDesiredMonitoring(
   }
 }
 
-async function applySeriesOnlyMonitoring(
+// What a book-level request asks for: just the one book, or its whole series.
+interface BookTarget {
+  title: string;
+  wholeSeries: boolean;
+}
+
+async function applyMonitoring(
   readarr: BookServer,
   authorId: number,
-  targetTitle: string,
+  target: BookTarget,
   { unmonitorOthers }: { unmonitorOthers: boolean }
 ): Promise<
   { book: ReadarrBook; seriesSize: number; newlyMonitoredCount: number } | undefined
@@ -288,14 +294,15 @@ async function applySeriesOnlyMonitoring(
   }
 
   const books = await readarr.api.getBooks(authorId);
-  const existingBook = findMatchingBook(books, targetTitle);
+  const existingBook = findMatchingBook(books, target.title);
   if (!existingBook) {
     return undefined;
   }
 
-  const matchedSeriesIds = existingBook.seriesTitle
-    ? seriesBookIds(books, existingBook.seriesTitle)
-    : [];
+  const matchedSeriesIds =
+    target.wholeSeries && existingBook.seriesTitle
+      ? seriesBookIds(books, existingBook.seriesTitle)
+      : [];
   const targetBookIds = matchedSeriesIds.length
     ? matchedSeriesIds
     : [existingBook.id];
@@ -361,11 +368,11 @@ const MONITORING_REASSERT_DELAYS_MS = [60_000, 300_000, 900_000, 3_600_000];
 function scheduleMonitoringReassert(
   readarr: BookServer,
   authorId: number,
-  targetTitle: string
+  target: BookTarget
 ) {
   for (const delayMs of MONITORING_REASSERT_DELAYS_MS) {
     setTimeout(() => {
-      applySeriesOnlyMonitoring(readarr, authorId, targetTitle, {
+      applyMonitoring(readarr, authorId, target, {
         unmonitorOthers: false,
       })
         .then((result) => {
@@ -374,7 +381,7 @@ function scheduleMonitoringReassert(
               label: 'Books',
               server: readarr.settings.name,
               authorId,
-              targetTitle,
+              title: target.title,
               found: !!result,
               restored: result?.newlyMonitoredCount,
             });
@@ -385,7 +392,7 @@ function scheduleMonitoringReassert(
             label: 'Books',
             server: readarr.settings.name,
             authorId,
-            targetTitle,
+            title: target.title,
             errorMessage: e.message,
           });
         });
@@ -414,37 +421,37 @@ const BACKGROUND_BOOK_MATCH_POLL_DELAYS_MS = [
 function scheduleBackgroundBookMatch(
   readarr: BookServer,
   authorId: number,
-  title: string,
+  target: BookTarget,
   userId: number | undefined
 ) {
   (async () => {
     for (const delayMs of BACKGROUND_BOOK_MATCH_POLL_DELAYS_MS) {
       await new Promise((r) => setTimeout(r, delayMs));
       const books = await readarr.api.getBooks(authorId);
-      if (!findMatchingBook(books, title)) {
+      if (!findMatchingBook(books, target.title)) {
         continue;
       }
-      const result = await applySeriesOnlyMonitoring(readarr, authorId, title, {
+      const result = await applyMonitoring(readarr, authorId, target, {
         unmonitorOthers: true,
       });
       if (result) {
         logger.info(
-          `Book request (${readarr.settings.name}): background match succeeded for "${title}" (author ${authorId})`,
+          `Book request (${readarr.settings.name}): background match succeeded for "${target.title}" (author ${authorId})`,
           { label: 'Books', userId, monitored: result.book.monitored }
         );
-        scheduleMonitoringReassert(readarr, authorId, title);
+        scheduleMonitoringReassert(readarr, authorId, target);
         return;
       }
     }
     logger.warn(
-      `Book request (${readarr.settings.name}): background match gave up for "${title}" (author ${authorId}) -- Readarr's metadata provider never surfaced a matching book`,
+      `Book request (${readarr.settings.name}): background match gave up for "${target.title}" (author ${authorId}) -- Readarr's metadata provider never surfaced a matching book`,
       { label: 'Books', userId }
     );
   })().catch((e) => {
     logger.warn('Book request: background match failed', {
       label: 'Books',
       authorId,
-      title,
+      title: target.title,
       errorMessage: e.message,
     });
   });
@@ -508,7 +515,7 @@ async function addOrFindAuthor(
 function scheduleBackgroundAuthorAddAndMatch(
   readarr: BookServer,
   lookup: ReadarrAuthorLookupResult,
-  title: string,
+  target: BookTarget,
   userId: number | undefined
 ) {
   (async () => {
@@ -523,15 +530,15 @@ function scheduleBackgroundAuthorAddAndMatch(
       searchForMissingBooks: false,
     });
     logger.info(
-      `Book request (${readarr.settings.name}): background author add succeeded for "${lookup.authorName}" (author ${added.id}) -- now waiting for "${title}" to appear`,
+      `Book request (${readarr.settings.name}): background author add succeeded for "${lookup.authorName}" (author ${added.id}) -- now waiting for "${target.title}" to appear`,
       { label: 'Books', userId }
     );
-    scheduleBackgroundBookMatch(readarr, added.id, title, userId);
+    scheduleBackgroundBookMatch(readarr, added.id, target, userId);
   })().catch((e) => {
     logger.warn('Book request: background author add failed', {
       label: 'Books',
       authorName: lookup.authorName,
-      title,
+      title: target.title,
       errorMessage: e.message,
     });
   });
@@ -540,7 +547,7 @@ function scheduleBackgroundAuthorAddAndMatch(
 function scheduleBackgroundAuthorLookupAddAndMatch(
   readarr: BookServer,
   authorName: string,
-  title: string | undefined,
+  target: BookTarget | undefined,
   userId: number | undefined
 ) {
   (async () => {
@@ -557,7 +564,7 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
     if (!lookup) {
       logger.warn(
         `Book request (${readarr.settings.name}): background author lookup found no Readarr metadata-provider match for "${authorName}"`,
-        { label: 'Books', userId, title }
+        { label: 'Books', userId, title: target?.title }
       );
       return;
     }
@@ -568,7 +575,7 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
       // AuthorMetadata quirk (see this file's header) hiding it from a
       // plain name match. Handle it exactly like an already-known author,
       // just with no response left to send.
-      if (!title) {
+      if (!target) {
         const readarrAuthor = await readarr.api.getAuthor(lookup.id);
         const books = await readarr.api.getBooks(lookup.id);
         const unmonitoredBookIds = books
@@ -591,13 +598,13 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
         return;
       }
 
-      scheduleBackgroundBookMatch(readarr, lookup.id, title, userId);
+      scheduleBackgroundBookMatch(readarr, lookup.id, target, userId);
       return;
     }
 
     // Genuinely new to Readarr.
-    if (title) {
-      scheduleBackgroundAuthorAddAndMatch(readarr, lookup, title, userId);
+    if (target) {
+      scheduleBackgroundAuthorAddAndMatch(readarr, lookup, target, userId);
       return;
     }
 
@@ -617,7 +624,7 @@ function scheduleBackgroundAuthorLookupAddAndMatch(
     logger.warn('Book request: background author lookup/add/match failed', {
       label: 'Books',
       authorName,
-      title,
+      title: target?.title,
       errorMessage: e.message,
     });
   });
@@ -935,7 +942,7 @@ type RequestOutcome = 'requested' | 'alreadyAdded' | 'notFound' | 'failed';
 async function requestFromServer(
   readarr: BookServer,
   authorName: string,
-  title: string | undefined,
+  target: BookTarget | undefined,
   userId: number | undefined
 ): Promise<RequestOutcome> {
   // Fast path (2026-12-23, Frankl incident part 2): check Readarr's
@@ -954,12 +961,12 @@ async function requestFromServer(
     scheduleBackgroundAuthorLookupAddAndMatch(
       readarr,
       authorName,
-      title,
+      target,
       userId
     );
     logger.info(
-      title
-        ? `Requested book "${title}" by "${authorName}" via ${readarr.settings.name} (resolving author in the background)`
+      target
+        ? `Requested book "${target.title}" by "${authorName}" via ${readarr.settings.name} (resolving author in the background)`
         : `Requested author "${authorName}" via ${readarr.settings.name} (resolving in the background)`,
       { label: 'Books', userId }
     );
@@ -968,7 +975,7 @@ async function requestFromServer(
 
   const authorId = localMatch.id;
 
-  if (!title) {
+  if (!target) {
     // Already exists in Readarr -- but possibly only because an
     // earlier book-level request added it with monitor: 'none' and
     // just that one book monitored. Same expand-what's-unmonitored
@@ -1005,13 +1012,13 @@ async function requestFromServer(
   // already populated by Readarr, so this stays synchronous and fast.
   const BOOK_LIST_RETRY_DELAYS_MS = [0, 1000, 2000, 3000, 5000];
   let outcome:
-    | { status: 'found'; result: NonNullable<Awaited<ReturnType<typeof applySeriesOnlyMonitoring>>> }
+    | { status: 'found'; result: NonNullable<Awaited<ReturnType<typeof applyMonitoring>>> }
     | { status: 'not_found' } = { status: 'not_found' };
   for (const delayMs of BOOK_LIST_RETRY_DELAYS_MS) {
     if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const books = await readarr.api.getBooks(authorId);
-    if (!findMatchingBook(books, title)) continue;
-    const attempt = await applySeriesOnlyMonitoring(readarr, authorId, title, {
+    if (!findMatchingBook(books, target.title)) continue;
+    const attempt = await applyMonitoring(readarr, authorId, target, {
       unmonitorOthers: false,
     });
     if (attempt) {
@@ -1032,7 +1039,7 @@ async function requestFromServer(
     return 'alreadyAdded';
   }
 
-  scheduleMonitoringReassert(readarr, authorId, title);
+  scheduleMonitoringReassert(readarr, authorId, target);
 
   const seriesNote =
     result.seriesSize > 1
@@ -1064,11 +1071,14 @@ booksRoutes.post(
     // title (an Open Library work title), when present, requests just that
     // one book instead of the author's whole bibliography -- the
     // book-level request granularity, mirroring music.ts's albumId. Omitted:
-    // request everything by this author.
-    const { authorName, title } = req.body as {
+    // request everything by this author. series widens a title to the whole
+    // series it belongs to.
+    const { authorName, title, series } = req.body as {
       authorName: string;
       title?: string;
+      series?: boolean;
     };
+    const target = title ? { title, wholeSeries: series === true } : undefined;
 
     // Each server is independent: one being down, or not knowing the book,
     // must not stop the other format from being requested.
@@ -1081,7 +1091,7 @@ booksRoutes.post(
             outcome: await requestFromServer(
               readarr,
               authorName,
-              title,
+              target,
               req.user?.id
             ),
           };

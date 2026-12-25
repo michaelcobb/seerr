@@ -6102,6 +6102,10 @@ paths:
                   type: string
                 title:
                   type: string
+                series:
+                  type: boolean
+                  description: >-
+                    With title, request every book in that book's series.
               required:
                 - authorName
       responses:

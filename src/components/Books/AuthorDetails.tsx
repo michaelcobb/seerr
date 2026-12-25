@@ -19,6 +19,7 @@ import { useIntl } from 'react-intl';
 const messages = defineMessages('components.Books.AuthorDetails', {
   requestall: 'Request All Books',
   requestbook: 'Request',
+  requestonebook: 'Request Book',
   requestseries: 'Request Series',
   requested: 'Requested',
   requesting: 'Requesting…',
@@ -51,10 +52,8 @@ interface AuthorWork {
   coverUrl?: string;
   alreadyAdded: boolean;
   // Only known once the book is already in Readarr's own DB -- see
-  // server/routes/books.ts. When present, requesting this book requests the
-  // whole series instead (and /request resolves that independently anyway,
-  // even for a book not yet in Readarr), so the UI labels and groups
-  // accordingly.
+  // server/routes/books.ts. When present, the whole series can be requested
+  // as well as just this book.
   seriesTitle?: string;
   // One entry per Readarr server, e.g. Audiobooks and Ebooks.
   formats?: { name: string; status: FormatStatus }[];
@@ -141,34 +140,31 @@ const AuthorDetails = () => {
     }
   };
 
-  const requestWork = async (work: AuthorWork) => {
+  const requestWork = async (work: AuthorWork, series = false) => {
     if (!author) {
       return;
     }
 
-    setRequestingWorkId(work.id);
+    setRequestingWorkId(series ? `${work.id}:series` : work.id);
     try {
       const { data } = await axios.post<RequestResponse>(
         '/api/v1/books/request',
-        { authorName: author.name, title: work.title }
+        { authorName: author.name, title: work.title, series }
       );
       const missed = (data.formats ?? [])
         .filter((f) => f.outcome === 'failed' || f.outcome === 'notFound')
         .map((f) => f.name);
       setAuthor({
         ...author,
-        // The backend expands this into the whole series when the book
-        // belongs to one, so mark every work sharing that series name as
-        // requested too, not just the one that was clicked.
         works: author.works.map((w) =>
           w.id === work.id ||
-          (work.seriesTitle && w.seriesTitle === work.seriesTitle)
+          (series && w.seriesTitle === work.seriesTitle)
             ? markRequested(w, missed)
             : w
         ),
       });
       addToast(
-        work.seriesTitle
+        series
           ? intl.formatMessage(messages.requestSeriesSuccess, {
               series: work.seriesTitle,
             })
@@ -201,6 +197,11 @@ const AuthorDetails = () => {
       </div>
     );
   }
+
+  const seriesComplete = (seriesTitle: string) =>
+    author.works.every(
+      (w) => w.seriesTitle !== seriesTitle || w.alreadyAdded
+    );
 
   return (
     <>
@@ -308,22 +309,34 @@ const AuthorDetails = () => {
               </div>
             </div>
             {author.canRequest && (
-              <Button
-                buttonType={work.alreadyAdded ? 'default' : 'primary'}
-                buttonSize="sm"
-                disabled={
-                  work.alreadyAdded || requestingWorkId === work.id
-                }
-                onClick={() => requestWork(work)}
-              >
-                {work.alreadyAdded
-                  ? intl.formatMessage(messages.requested)
-                  : requestingWorkId === work.id
-                    ? intl.formatMessage(messages.requesting)
-                    : work.seriesTitle
-                      ? intl.formatMessage(messages.requestseries)
-                      : intl.formatMessage(messages.requestbook)}
-              </Button>
+              <div className="flex shrink-0 flex-col gap-1">
+                <Button
+                  buttonType={work.alreadyAdded ? 'default' : 'primary'}
+                  buttonSize="sm"
+                  disabled={work.alreadyAdded || !!requestingWorkId}
+                  onClick={() => requestWork(work)}
+                >
+                  {work.alreadyAdded
+                    ? intl.formatMessage(messages.requested)
+                    : requestingWorkId === work.id
+                      ? intl.formatMessage(messages.requesting)
+                      : work.seriesTitle
+                        ? intl.formatMessage(messages.requestonebook)
+                        : intl.formatMessage(messages.requestbook)}
+                </Button>
+                {work.seriesTitle && !seriesComplete(work.seriesTitle) && (
+                  <Button
+                    buttonType="primary"
+                    buttonSize="sm"
+                    disabled={!!requestingWorkId}
+                    onClick={() => requestWork(work, true)}
+                  >
+                    {requestingWorkId === `${work.id}:series`
+                      ? intl.formatMessage(messages.requesting)
+                      : intl.formatMessage(messages.requestseries)}
+                  </Button>
+                )}
+              </div>
             )}
           </li>
         ))}

@@ -158,8 +158,10 @@ describe('POST /books/request', () => {
     getSettings().readarr = [];
   });
 
-  const send = (title?: string, authorName = 'Frank Herbert') =>
-    request(app).post('/books/request').send({ authorName, title });
+  const send = (title?: string, series?: boolean) =>
+    request(app)
+      .post('/books/request')
+      .send({ authorName: 'Frank Herbert', title, series });
 
   it('requests only the chosen book, from both servers', async () => {
     audio.knows(10, false);
@@ -171,6 +173,25 @@ describe('POST /books/request', () => {
     assert.deepStrictEqual(audio.searched, [11]);
     assert.deepStrictEqual(ebook.searched, [21]);
     assert.strictEqual(ebook.books[0].monitored, false);
+  });
+
+  it('requests the whole series only when asked to', async () => {
+    const asSeries = (server: FakeReadarr) =>
+      server.books.forEach((b, i) =>
+        Object.assign(b, { seriesTitle: `Test Series #${i + 1}` })
+      );
+    audio.knows(10, false);
+    ebook.knows(20, false);
+    asSeries(audio);
+    asSeries(ebook);
+
+    await send('Soul Catcher');
+    assert.deepStrictEqual(audio.searched, [11]);
+    assert.deepStrictEqual(ebook.searched, [21]);
+
+    await send('Soul Catcher', true);
+    assert.deepStrictEqual(audio.searched, [11, 10]);
+    assert.deepStrictEqual(ebook.searched, [21, 20]);
   });
 
   it('keeps separate monitoring files, as ids differ per server', async () => {
